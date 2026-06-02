@@ -1307,6 +1307,18 @@
           <span class="ctx-unit">m</span>
         </div>
       </div>
+      <div class="ctx-divider" style="height:1px;margin:6px 0;background:var(--border2)"></div>
+      <label style="display:flex;align-items:center;gap:6px;padding:2px 0;font-size:11px;color:var(--text2);cursor:pointer">
+        <input type="checkbox" id="stair-banister" onchange="toggleStairBanister(this.checked)" style="width:13px;height:13px;cursor:pointer;accent-color:#2a6dd4">
+        Banister
+      </label>
+      <div class="ctx-field" id="stair-banister-style-wrap" style="display:none;margin:2px 0 0">
+        <span class="ctx-lbl">Rail</span>
+        <select id="stair-banister-style" onchange="applyStairBanisterStyle(this.value)" style="font-size:11px;padding:2px 6px;border-radius:4px;border:1px solid var(--border2);background:var(--bg);color:var(--text)">
+          <option value="solid">Solid panel</option>
+          <option value="spindle">Spindles</option>
+        </select>
+      </div>
     </div>
   </div>
 
@@ -1723,6 +1735,20 @@
     <svg width="13" height="13" viewBox="0 0 13 13" fill="none"><path d="M3 4h7M5.5 4V2.5h2V4M4 4l0.5 7h4L9 4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/></svg>
     Delete this plan
   </div>
+  <div id="ctx-plan-levels" style="display:none;padding:6px 10px 4px">
+    <div style="font-size:10px;color:var(--text3);margin-bottom:5px">Building levels for this sheet</div>
+    <div style="display:flex;align-items:center;gap:6px;font-size:11px;font-family:var(--mono)">
+      <span style="color:var(--text2);font-family:var(--sans)">From</span>
+      <input type="number" id="ctx-plan-level-from" min="2" max="99" step="1"
+        style="width:44px;padding:2px 4px;border:1px solid var(--border2);border-radius:4px;font:inherit"
+        onmousedown="event.stopPropagation()" oninput="applyPlanLevelRangeLive()">
+      <span style="color:var(--text2);font-family:var(--sans)">To</span>
+      <input type="number" id="ctx-plan-level-to" min="2" max="99" step="1"
+        style="width:44px;padding:2px 4px;border:1px solid var(--border2);border-radius:4px;font:inherit"
+        onmousedown="event.stopPropagation()" oninput="applyPlanLevelRangeLive()">
+    </div>
+    <div id="ctx-plan-level-hint" style="font-size:9px;color:var(--text3);margin-top:4px;line-height:1.35"></div>
+  </div>
   </div>
 </div>
 
@@ -1847,6 +1873,7 @@ let state = {
   planSnapM: 0.5,  // plan canvas snap increment in metres (0 = off)
 };
 let multiSelected = [];
+let selectedConnectors = []; // {modIdx, connIdx}[]
 let modMultiSelected = []; // module editor multi-select (shape ids)
 let modMarqueeActive = false;
 let modMarqueeStart = null;
@@ -1959,6 +1986,111 @@ function snapPlan(v) {
 }
 function snapToGrid(v) { return snapPlan(v); }
 
+function planArrowStepPx() {
+  const step = planSnapStepPx();
+  return step > 0 ? step : 0;
+}
+
+function modArrowStepM() {
+  return state.modSnapM || 0;
+}
+
+function nudgePlanObject(o, dx, dy) {
+  if (o.type === 'separator' && o.pts?.length) {
+    o.pts = o.pts.map(p => ({ x: snapPlan(p.x + dx), y: snapPlan(p.y + dy) }));
+  } else if (o.type === 'circle') {
+    o.cx = snapPlan((o.cx != null ? o.cx : (o.x + o.r)) + dx);
+    o.cy = snapPlan((o.cy != null ? o.cy : (o.y + o.r)) + dy);
+  } else if (o.type === 'polygon') {
+    o.cx = snapPlan(o.cx + dx);
+    o.cy = snapPlan(o.cy + dy);
+  } else if (o.type === 'line') {
+    o.x1 = snapPlan(o.x1 + dx); o.y1 = snapPlan(o.y1 + dy);
+    o.x2 = snapPlan(o.x2 + dx); o.y2 = snapPlan(o.y2 + dy);
+  } else if (o.type === 'curve') {
+    o.x1 = snapPlan(o.x1 + dx); o.y1 = snapPlan(o.y1 + dy);
+    o.x2 = snapPlan(o.x2 + dx); o.y2 = snapPlan(o.y2 + dy);
+    o.cx = snapPlan(o.cx + dx); o.cy = snapPlan(o.cy + dy);
+  } else if (o.x != null && o.y != null) {
+    o.x = snapPlan(o.x + dx);
+    o.y = snapPlan(o.y + dy);
+  }
+}
+
+function tryNudgePlanSelection(ix, iy) {
+  if (edgeEditState || state.drawing || state.pendingFurniture || state.dragging || state.multiDragging) return false;
+  const step = planArrowStepPx();
+  if (step <= 0) return false;
+  const dx = ix * step, dy = iy * step;
+  const ids = multiSelected.length ? multiSelected : (state.selected ? [state.selected] : []);
+  if (!ids.length) return false;
+  historySnapshot();
+  let moved = false;
+  objects().forEach(o => {
+    if (!ids.includes(o.id)) return;
+    nudgePlanObject(o, dx, dy);
+    moved = true;
+  });
+  if (moved) { draw2D(); rebuild3D(); }
+  return moved;
+}
+
+function snapModShapeAfterNudge(sh, mod, view) {
+  const maxX = view === 'side' ? 2.0 : mod.w;
+  if ((state.modSnapM || 0) <= 0 || !state.modSnapModes?.grid) return;
+  if (sh.type === 'circle') {
+    sh.cx = Math.max(0, Math.min(maxX, modSnapVal(sh.cx)));
+    sh.cy = Math.max(0, Math.min(mod.h, modSnapVal(sh.cy)));
+    clampModCircle(sh, mod);
+  } else if (sh.type === 'line') {
+    sh.x1 = modSnapVal(Math.max(0, Math.min(mod.w, sh.x1)));
+    sh.y1 = modSnapVal(Math.max(0, Math.min(mod.h, sh.y1)));
+    sh.x2 = modSnapVal(Math.max(0, Math.min(mod.w, sh.x2)));
+    sh.y2 = modSnapVal(Math.max(0, Math.min(mod.h, sh.y2)));
+  } else if (sh.type === 'polyline' && sh.pts) {
+    sh.pts = sh.pts.map(p => ({
+      x: Math.max(0, Math.min(maxX, modSnapVal(p.x))),
+      y: Math.max(0, Math.min(mod.h, modSnapVal(p.y))),
+    }));
+  } else if (sh.x != null) {
+    sh.x = Math.max(0, Math.min(maxX - (sh.w || 0), modSnapVal(sh.x)));
+    sh.y = Math.max(0, Math.min(mod.h - (sh.h || 0), modSnapVal(sh.y)));
+  }
+}
+
+function tryNudgeModSelection(ix, iy) {
+  if (modShapeDrag || modMultiDrag || modHandleDrag || modDraw2?.active || modMarqueeActive) return false;
+  if (state.currentModule == null) return false;
+  const ids = modMultiSelected.length ? [...modMultiSelected]
+    : (state.modSelectedShape != null ? [state.modSelectedShape] : []);
+  if (!ids.length) return false;
+  const mod = state.modules[state.currentModule];
+  if (!mod) return false;
+  const step = modArrowStepM();
+  if (step <= 0) return false;
+  const dx = ix * step, dy = iy * step;
+  historySnapshot();
+  let moved = false;
+  ids.forEach(id => {
+    const sh = (mod.shapes || []).find(s => s.id === id);
+    if (!sh) return;
+    const orig = storeModDragOrigin(sh);
+    if (!orig) return;
+    applyModDragDelta(sh, orig, dx, dy, mod, sh.view || 'front');
+    snapModShapeAfterNudge(sh, mod, sh.view || 'front');
+    moved = true;
+  });
+  if (moved) { draw2D(); updateModHandles(); }
+  return moved;
+}
+
+function tryNudgeSelectionArrow(code) {
+  const arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[code];
+  if (!arrow) return false;
+  if (tryNudgeModSelection(arrow[0], arrow[1])) return true;
+  return tryNudgePlanSelection(arrow[0], arrow[1]);
+}
+
 // ═══════════════════════════════════════════════════════
 // 2D DRAW
 // ═══════════════════════════════════════════════════════
@@ -1966,6 +2098,86 @@ let PLAN_W = 3600, PLAN_H = 2400; const PLAN_GAP = 600; // world units (75m × 5
 
 function planOriginY(planIdx) {
   return planIdx * (PLAN_H + PLAN_GAP);
+}
+
+function buildingFloorH() {
+  const rep = state.plans[0]?.objects?.find(o => ['mass', 'wall', 'grid', 'stair', 'fgrid'].includes(o.type));
+  return rep ? (rep.floorH || 3.2) : 3.2;
+}
+
+function buildingMaxFloors() {
+  const rep = state.plans[0]?.objects?.find(o => ['mass', 'wall', 'grid', 'stair', 'fgrid'].includes(o.type));
+  return rep ? (rep.floors || 4) : 4;
+}
+
+// Building levels are 1-based (1 = ground). Upper plan sheets can span a level range.
+function normalizePlanLevels(plan, planIdx) {
+  const bFloors = buildingMaxFloors();
+  if (planIdx === 0) return { from: 1, to: 1 };
+  const fallback = Math.min(planIdx + 1, bFloors);
+  let from = parseInt(plan?.levelFrom, 10);
+  let to = parseInt(plan?.levelTo, 10);
+  if (!Number.isFinite(from)) from = fallback;
+  if (!Number.isFinite(to)) to = from;
+  from = Math.max(2, Math.min(from, bFloors));
+  to = Math.max(from, Math.min(to, bFloors));
+  return { from, to };
+}
+
+function planSheetLevels(planIdx) {
+  const plan = state.plans[planIdx];
+  if (!plan || planIdx === 0) return [1];
+  const { from, to } = normalizePlanLevels(plan, planIdx);
+  const levels = [];
+  for (let l = from; l <= to; l++) levels.push(l);
+  return levels;
+}
+
+function levelElevationM(level, floorH) {
+  const fh = floorH || buildingFloorH();
+  return Math.max(0, (level - 1) * fh);
+}
+
+function planSheetCutLevel(planIdx) {
+  const levels = planSheetLevels(planIdx);
+  return levels[Math.floor((levels.length - 1) / 2)] || 2;
+}
+
+function planSheetLevelLabel(planIdx) {
+  if (planIdx === 0) return 'Ground Floor';
+  const { from, to } = normalizePlanLevels(state.plans[planIdx], planIdx);
+  if (from === to) return `Level ${from}`;
+  return `Levels ${from}–${to}`;
+}
+
+function updatePlanSubtitleFromLevels(plan, planIdx) {
+  if (planIdx === 0) {
+    plan.subtitle = 'Ground Floor';
+    return;
+  }
+  plan.subtitle = planSheetLevelLabel(planIdx);
+}
+
+function suggestNextPlanLevel() {
+  let maxLevel = 1;
+  state.plans.forEach((p, i) => {
+    if (i === 0) return;
+    maxLevel = Math.max(maxLevel, normalizePlanLevels(p, i).to);
+  });
+  return Math.min(maxLevel + 1, buildingMaxFloors());
+}
+
+// conn.planIdx = plan sheet index. row = 0-based facade row (0 = ground floor).
+function moduleConnectorTilesRow(conn, row) {
+  const sheetIdx = connPlanIdx(conn);
+  if (sheetIdx === 0) return true;
+  return planSheetLevels(sheetIdx).includes(row + 1);
+}
+
+function moduleConnectorCoversRow(conn, row) {
+  const sheetIdx = connPlanIdx(conn);
+  if (sheetIdx === 0) return row === 0;
+  return planSheetLevels(sheetIdx).includes(row + 1);
 }
 
 function draw2D() {
@@ -1995,17 +2207,12 @@ function draw2D() {
 
     // Plan sheet label: rendered as HTML overlay (see updatePlanLabels), not on canvas
 
-    // Upper plans: section cut through Plan 01 objects at 1.0m above this floor's slab level
+    // Upper plans: section cut through Plan 01 objects at 1.0m above this sheet's cut level
     if (idx > 0) {
-      // Compute the base elevation of floor idx by summing actual floorH per storey
-      // Each floor in the model = one plan sheet (idx 1 = floor 1, idx 2 = floor 2, etc.)
-      // Floor idx base = sum of floorH for floors 0..idx-1 on Plan 01 objects
       const objs0 = state.plans[0].objects;
-      const rep0 = objs0.find(o => ['mass','wall','grid','stair'].includes(o.type));
-      const floorH = rep0 ? (rep0.floorH || 3.2) : 3.2;
-      // Base elevation of this floor = idx * floorH (each plan = one storey)
-      const floorBaseM = idx * floorH;
-      // Section cut at exactly 1.0m above the floor slab
+      const floorH = buildingFloorH();
+      const cutLevel = planSheetCutLevel(idx);
+      const floorBaseM = levelElevationM(cutLevel, floorH);
       const cutM = floorBaseM + 1.0;
 
       ctx2.save();
@@ -2017,10 +2224,9 @@ function draw2D() {
           // Visible if cut plane is within the object's vertical extent [0, fl*fh]
           visible = cutM > 0 && cutM < fl * fh;
         } else if (obj.type === 'slab') {
-          // Slab panel exists at floor idx if idx < fl
-          visible = idx < fl;
+          visible = (cutLevel - 1) < fl;
         } else {
-          visible = idx < fl;
+          visible = (cutLevel - 1) < fl;
         }
         if (visible) drawSectionCut(obj, idx);
       });
@@ -2108,7 +2314,7 @@ function drawObject2D(obj, planIdx) {
   } else if (obj.type === 'void') {
     drawVoidRect(obj, sel, yOff);
   } else if (obj.type === 'stair') {
-    drawStair(obj, sel, yOff);
+    drawStair(obj, sel, multiSel, yOff);
   } else if (obj.type === 'circle') {
     drawCircle2D(obj, sel, multiSel, yOff);
   } else if (obj.type === 'rect2d') {
@@ -2327,6 +2533,8 @@ function drawSectionCut(obj, planIdx) {
     drawGridRoofOverhang2D(obj, s.x, s.y, sw, sh, sel, hasPoly);
   }
 
+  if (sel) drawHandles(s.x, s.y, sw, sh);
+
   ctx2.restore();
 }
 
@@ -2415,35 +2623,41 @@ function drawVoidRect(obj, sel, yOff=0) {
   if (sel) drawHandles(s.x, s.y, sw, sh);
 }
 
-function voidVisibleOnUpperPlan(voidObj, planIdx, objs0, floorH) {
+function voidVisibleAtLevel(voidObj, level, objs0, floorH) {
+  if (level <= 1) return false;
   if (voidObj.cutSlabs === false && voidObj.cutGrid === false) return false;
   const rep = objs0.find(o => ['mass', 'wall', 'grid', 'stair', 'fgrid'].includes(o.type));
   const bFloors = rep ? (rep.floors || 4) : 4;
-  if (planIdx >= bFloors) return false;
+  if (level > bFloors) return false;
+  const floorIdx = level - 1;
 
   const hosts = objs0.filter(o =>
     ['mass', 'wall', 'grid', 'fgrid', 'slab', 'stair'].includes(o.type) &&
     rectsOverlap(voidObj, o)
   );
-  if (!hosts.length) return planIdx < bFloors;
+  if (!hosts.length) return level <= bFloors;
 
-  const cutM = planIdx * floorH + 1.0;
+  const cutM = floorIdx * floorH + 1.0;
   return hosts.some(host => {
     const fl = host.floors || 1;
     const fh = host.floorH || floorH;
     if (voidObj.cutSlabs !== false) {
-      if (host.type === 'slab') return planIdx < fl;
+      if (host.type === 'slab') return floorIdx < fl;
       if (host.type === 'grid' || host.type === 'fgrid') {
-        if (host.hasSlab) return planIdx <= fl;
-        return planIdx < fl;
+        if (host.hasSlab) return floorIdx <= fl;
+        return floorIdx < fl;
       }
-      if (['mass', 'wall', 'stair'].includes(host.type)) return planIdx < fl;
+      if (['mass', 'wall', 'stair'].includes(host.type)) return floorIdx < fl;
     }
     if (voidObj.cutGrid !== false && (host.type === 'grid' || host.type === 'fgrid')) {
       return cutM > 0 && cutM < fl * fh;
     }
-    return planIdx < fl;
+    return floorIdx < fl;
   });
+}
+
+function voidVisibleOnUpperPlan(voidObj, planIdx, objs0, floorH) {
+  return voidVisibleAtLevel(voidObj, planSheetCutLevel(planIdx), objs0, floorH);
 }
 
 function drawVoidSectionCut(voidObj, planIdx) {
@@ -2802,11 +3016,14 @@ function pointInPoly(poly, c, r, cols, rows) {
   return inside;
 }
 
-function drawStair(obj, sel, yOff=0) {
+function drawStair(obj, sel, multiSel=false, yOff=0) {
   const s = wts(obj.x, obj.y, yOff);
   const sw = obj.w * state.zoom, sh = obj.h * state.zoom;
   const stairColor = obj.color || '#c8c0b0';
   const isCirc = obj.stairType === 'circular';
+  const rotDeg = obj.rotation || 0;
+  const rotRad = rotDeg * Math.PI / 180;
+  const strokeCol = sel ? '#2a6dd4' : multiSel ? '#e07820' : null;
 
   // Punch a white hole over any overlapping slab
   state.plans[state.currentPlan].objects.forEach(other => {
@@ -2840,29 +3057,31 @@ function drawStair(obj, sel, yOff=0) {
     ctx2.globalAlpha = 1;
 
     // Tread spokes every 30°
-    ctx2.strokeStyle = sel ? 'rgba(42,109,212,0.5)' : 'rgba(0,0,0,0.35)';
+    ctx2.strokeStyle = strokeCol ? (sel ? 'rgba(42,109,212,0.5)' : 'rgba(224,120,32,0.45)') : 'rgba(0,0,0,0.35)';
     ctx2.lineWidth = 0.7;
     for (let a = 0; a < 360; a += 30) {
-      const rad = a * Math.PI / 180;
+      const rad = rotRad + a * Math.PI / 180;
       ctx2.beginPath();
       ctx2.moveTo(cx + Math.cos(rad)*rIn, cy + Math.sin(rad)*rIn);
       ctx2.lineTo(cx + Math.cos(rad)*rOut, cy + Math.sin(rad)*rOut);
       ctx2.stroke();
     }
     // Outer + inner circle borders
-    ctx2.strokeStyle = sel ? '#2a6dd4' : 'rgba(0,0,0,0.5)';
-    ctx2.lineWidth = sel ? 1.6 : 1;
+    ctx2.strokeStyle = strokeCol || 'rgba(0,0,0,0.5)';
+    ctx2.lineWidth = sel || multiSel ? 1.6 : 1;
+    if (multiSel && !sel) { ctx2.setLineDash([4, 3]); }
     ctx2.beginPath(); ctx2.arc(cx, cy, rOut, 0, Math.PI*2); ctx2.stroke();
+    ctx2.setLineDash([]);
     ctx2.beginPath(); ctx2.arc(cx, cy, rIn, 0, Math.PI*2); ctx2.stroke();
     // Up-arc spiral indicator
-    ctx2.strokeStyle = sel ? '#2a6dd4' : 'rgba(0,0,0,0.55)';
+    ctx2.strokeStyle = strokeCol || 'rgba(0,0,0,0.55)';
     ctx2.lineWidth = 1.2;
     const rMid = (rIn + rOut) / 2;
     ctx2.beginPath();
-    ctx2.arc(cx, cy, rMid, -Math.PI/2, Math.PI*0.85);
+    ctx2.arc(cx, cy, rMid, rotRad - Math.PI/2, rotRad + Math.PI*0.85);
     ctx2.stroke();
     // Arrowhead at arc end
-    const ea = Math.PI*0.85;
+    const ea = rotRad + Math.PI*0.85;
     const ex = cx + Math.cos(ea)*rMid, ey = cy + Math.sin(ea)*rMid;
     const tang = ea + Math.PI/2;
     ctx2.beginPath();
@@ -2872,7 +3091,9 @@ function drawStair(obj, sel, yOff=0) {
     ctx2.lineTo(ex - Math.cos(tang+0.4)*6, ey - Math.sin(tang+0.4)*6);
     ctx2.stroke();
 
+    drawStairBanister2D(obj, s, sw, sh, true);
     if (sel) drawHandles(s.x, s.y, sw, sh);
+    else if (multiSel) drawMultiSelOutline(s.x, s.y, sw, sh, sel, multiSel);
     return;
   }
 
@@ -2880,10 +3101,12 @@ function drawStair(obj, sel, yOff=0) {
   const steps = Math.max(4, Math.round(sh / (10 * state.zoom)));
   ctx2.fillStyle = stairColor; ctx2.globalAlpha = 0.25;
   ctx2.fillRect(s.x, s.y, sw, sh); ctx2.globalAlpha = 1;
-  ctx2.strokeStyle = sel ? '#2a6dd4' : 'rgba(0,0,0,0.28)';
-  ctx2.lineWidth = sel ? 1.5 : 0.75;
+  ctx2.strokeStyle = strokeCol || 'rgba(0,0,0,0.28)';
+  ctx2.lineWidth = sel || multiSel ? 1.5 : 0.75;
+  if (multiSel && !sel) { ctx2.setLineDash([4, 3]); }
   ctx2.strokeRect(s.x, s.y, sw, sh);
-  ctx2.strokeStyle = sel ? 'rgba(42,109,212,0.3)' : 'rgba(0,0,0,0.32)';
+  ctx2.setLineDash([]);
+  ctx2.strokeStyle = sel ? 'rgba(42,109,212,0.3)' : multiSel ? 'rgba(224,120,32,0.3)' : 'rgba(0,0,0,0.32)';
   ctx2.lineWidth = 0.5;
   for (let i = 1; i < steps; i++) {
     const y = s.y + (sh / steps) * i;
@@ -2895,7 +3118,10 @@ function drawStair(obj, sel, yOff=0) {
     ctx2.moveTo(ax-4, ay); ctx2.lineTo(ax, ay-3); ctx2.lineTo(ax+4, ay);
     ctx2.strokeStyle = '#2a6dd4'; ctx2.lineWidth = 1; ctx2.stroke();
     drawHandles(s.x, s.y, sw, sh);
+  } else if (multiSel) {
+    drawMultiSelOutline(s.x, s.y, sw, sh, sel, multiSel);
   }
+  drawStairBanister2D(obj, s, sw, sh, false);
 }
 
 function drawColumn(obj, sel, yOff=0) {
@@ -3035,12 +3261,95 @@ function drawSeparator2D(obj, sel, multiSel=false, yOff=0) {
   ctx2.restore();
 }
 
-function separatorDeckY(obj, planIdx, elevOffset, objs) {
-  if (!obj.pts?.length) return elevOffset;
+function separatorBounds(obj) {
+  if (!obj.pts?.length) return null;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  obj.pts.forEach(p => {
+    x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y);
+    x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y);
+  });
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+function separatorPtsMatch(a, b, tolPx) {
+  const tol = tolPx || PX_PER_M * 0.05;
+  if (!a?.pts?.length || !b?.pts?.length || a.pts.length !== b.pts.length) return false;
+  return a.pts.every((p, i) => Math.hypot(p.x - b.pts[i].x, p.y - b.pts[i].y) <= tol);
+}
+
+function separatorVisibleIn3D(obj, planIdx, level, objs0, floorH) {
+  if (planIdx === 0) {
+    // Same polyline copied to ground plan → skip ground ghost when upper sheets own it
+    for (let pi = 1; pi < state.plans.length; pi++) {
+      for (const other of state.plans[pi].objects) {
+        if (other.type === 'separator' && separatorPtsMatch(obj, other)) return false;
+      }
+    }
+    return true;
+  }
+
+  const bFloors = buildingMaxFloors();
+  const floorIdx = level - 1;
+  if (level <= 1 || level > bFloors) return false;
+
+  const bounds = separatorBounds(obj);
+  if (!bounds || (bounds.w < 1 && bounds.h < 1)) return false;
+
+  const hosts = objs0.filter(o =>
+    ['mass', 'wall', 'grid', 'fgrid', 'slab', 'stair'].includes(o.type) &&
+    rectsOverlap(bounds, o)
+  );
+  if (!hosts.length) return false;
+
+  return hosts.some(host => {
+    const fl = host.floors || 1;
+    if (host.type === 'slab') return floorIdx < fl;
+    if (host.type === 'grid' || host.type === 'fgrid') {
+      if (host.hasSlab) return floorIdx <= fl;
+      return floorIdx < fl;
+    }
+    return floorIdx < fl;
+  });
+}
+
+function separatorDeckY(obj, planIdx, elevOffset, objs0, level) {
+  if (!obj.pts?.length) return planIdx > 0 ? elevOffset : 0;
+
   const cx = obj.pts.reduce((s, p) => s + p.x, 0) / obj.pts.length;
   const cy = obj.pts.reduce((s, p) => s + p.y, 0) / obj.pts.length;
-  const probe = { x: cx - 1, y: cy - 1, w: 2, h: 2, type: 'furniture' };
-  return furnitureFloorY(probe, planIdx, elevOffset);
+  const floorIdx = (level || 1) - 1;
+
+  if (planIdx === 0) {
+    const probe = { x: cx - 1, y: cy - 1, w: 2, h: 2, type: 'furniture' };
+    return furnitureFloorY(probe, 0, 0);
+  }
+
+  // Upper plans: never fall back to ground — anchor to this floor's deck from plan 0 structure
+  let deckY = elevOffset;
+  const probeRect = { x: cx - 1, y: cy - 1, w: 2, h: 2 };
+
+  for (const c of (state.plans[planIdx]?.objects || [])) {
+    if (!['slab', 'grid', 'fgrid'].includes(c.type)) continue;
+    if (!pointInFurnitureContainer(c, cx, cy)) continue;
+    deckY = elevOffset + (c.type === 'slab' ? 0.3 : 0);
+    return deckY;
+  }
+
+  for (const c of objs0) {
+    if (!['grid', 'fgrid', 'mass', 'wall', 'slab'].includes(c.type)) continue;
+    if (!rectsOverlap(probeRect, c)) continue;
+    const fl = c.floors || 1;
+    const onSlabDeck = c.type === 'slab' || ((c.type === 'grid' || c.type === 'fgrid') && c.hasSlab);
+    if (onSlabDeck) {
+      if (floorIdx >= fl) continue;
+      deckY = Math.max(deckY, elevOffset + 0.18);
+    } else if (floorIdx < fl) {
+      deckY = Math.max(deckY, elevOffset);
+    }
+    return Math.max(deckY, elevOffset);
+  }
+
+  return Math.max(deckY, elevOffset);
 }
 
 function buildBanisterSegment3D(p1, p2, deckY, h, style, SC, CX, CZ, col) {
@@ -3080,6 +3389,301 @@ function buildBanisterSegment3D(p1, p2, deckY, h, style, SC, CX, CZ, col) {
       sp.position.set(t, spindleCY, 0);
       sp.castShadow = true;
       group.add(sp);
+    }
+  }
+}
+
+function buildHandrailTube3D(points, col, radius = 0.028) {
+  if (!points || points.length < 2) return;
+  const mat = getMat(col || '#888888', 0.8);
+  const up = new THREE.Vector3(0, 1, 0);
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[i], p1 = points[i + 1];
+    const dir = new THREE.Vector3().subVectors(p1, p0);
+    const len = dir.length();
+    if (len < 0.002) continue;
+    const cyl = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, len, 8), mat);
+    cyl.position.copy(p0).add(p1).multiplyScalar(0.5);
+    const axis = dir.clone().normalize();
+    if (axis.lengthSq() > 1e-8) {
+      cyl.quaternion.setFromUnitVectors(up, axis);
+    }
+    cyl.castShadow = true;
+    threeScene.add(cyl); building3D.push(cyl);
+  }
+}
+
+function spiralHandrailPoint(cxW, cyW, rPx, ang, y, SC, CX, CZ) {
+  const px = cxW + Math.cos(ang) * rPx;
+  const py = cyW + Math.sin(ang) * rPx;
+  return new THREE.Vector3((px - CX) * SC, y, (py - CZ) * SC);
+}
+
+function circularStairTreadTopY(floorBase, stepIdx, riser) {
+  // tread.position.y = floorBase + (stepIdx+1)*riser; extruded +riser in Y → top surface
+  return floorBase + (stepIdx + 1) * riser + riser;
+}
+
+function circularStairRailPts(cxW, cyW, rPx, ang0, ang1, deckY0, deckY1, yAtDeck, SC, CX, CZ, segs) {
+  const pts = [];
+  const span = ang1 - ang0;
+  const steps = Math.max(2, segs);
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const ang = ang0 + span * t;
+    const deck = deckY0 + (deckY1 - deckY0) * t;
+    pts.push(spiralHandrailPoint(cxW, cyW, rPx, ang, yAtDeck(deck), SC, CX, CZ));
+  }
+  return pts;
+}
+
+function buildSlopedBanisterSegment3D(p1, p2, deckY1, deckY2, h, style, SC, CX, CZ, col, part = 'full') {
+  const dx = p2.x - p1.x, dy = p2.y - p1.y;
+  const horizLenM = pxToM(Math.hypot(dx, dy));
+  const rise = deckY2 - deckY1;
+  const lenM = Math.hypot(horizLenM, Math.abs(rise));
+  if (lenM < 0.05) return;
+  const pitch = Math.atan2(rise, horizLenM);
+  const planAngle = Math.atan2(dy, dx);
+  const railMat = getMat(col || '#888888', 0.75);
+  const railThick = 0.05;
+  const group = new THREE.Group();
+  group.position.set((p1.x - CX) * SC, deckY1, (p1.y - CZ) * SC);
+  group.rotation.order = 'YXZ';
+  group.rotation.y = -planAngle;
+  group.rotation.x = pitch;
+
+  if (part === 'top' || part === 'full') {
+    const top = new THREE.Mesh(new THREE.BoxGeometry(lenM, railThick, 0.06), railMat);
+    top.position.set(lenM / 2, h - railThick / 2, 0);
+    top.castShadow = true;
+    group.add(top);
+  }
+
+  if (part === 'full') {
+    if (style === 'solid') {
+      const panelH = h - railThick;
+      const panel = new THREE.Mesh(new THREE.BoxGeometry(lenM, panelH, 0.025), railMat);
+      panel.position.set(lenM / 2, panelH / 2, 0);
+      panel.castShadow = true;
+      group.add(panel);
+    } else {
+      const bot = new THREE.Mesh(new THREE.BoxGeometry(lenM, railThick, 0.04), railMat);
+      bot.position.set(lenM / 2, railThick / 2, 0);
+      group.add(bot);
+      const spindleH = h - 2 * railThick;
+      const spindleCY = railThick + spindleH / 2;
+      const n = Math.max(2, Math.round(lenM / BANISTER_SPINDLE_SPACING_M));
+      for (let i = 0; i <= n; i++) {
+        const t = (i / n) * lenM;
+        const sp = new THREE.Mesh(new THREE.BoxGeometry(0.025, spindleH, 0.025), railMat);
+        sp.position.set(t, spindleCY, 0);
+        sp.castShadow = true;
+        group.add(sp);
+      }
+    }
+  } else if (part === 'bottom') {
+    const bot = new THREE.Mesh(new THREE.BoxGeometry(lenM, railThick, 0.04), railMat);
+    bot.position.set(lenM / 2, railThick / 2, 0);
+    group.add(bot);
+  }
+
+  if (group.children.length) {
+    threeScene.add(group); building3D.push(group);
+  }
+}
+
+function buildHelixHandrail3D(cxW, cyW, r, a0, a1, deckY0, deckY1, h, SC, CX, CZ, col, part, segs = 36) {
+  const span = a1 - a0;
+  if (Math.abs(span) < 1e-4) return;
+  const steps = Math.max(6, segs);
+  for (let i = 0; i < steps; i++) {
+    const t0 = i / steps, t1 = (i + 1) / steps;
+    const ang0 = a0 + span * t0, ang1 = a0 + span * t1;
+    const p0 = { x: cxW + Math.cos(ang0) * r, y: cyW + Math.sin(ang0) * r };
+    const p1 = { x: cxW + Math.cos(ang1) * r, y: cyW + Math.sin(ang1) * r };
+    const d0 = deckY0 + (deckY1 - deckY0) * t0;
+    const d1 = deckY0 + (deckY1 - deckY0) * t1;
+    buildSlopedBanisterSegment3D(p0, p1, d0, d1, h, 'solid', SC, CX, CZ, col, part);
+  }
+}
+
+function buildHelixBanisterSpindles3D(cxW, cyW, r, a0, a1, deckY0, deckY1, h, SC, CX, CZ, col, segs = 24) {
+  const span = a1 - a0;
+  if (Math.abs(span) < 1e-4) return;
+  const railMat = getMat(col || '#888888', 0.75);
+  const railThick = 0.05;
+  const spindleH = h - 2 * railThick;
+  const steps = Math.max(4, segs);
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const ang = a0 + span * t;
+    const px = cxW + Math.cos(ang) * r;
+    const py = cyW + Math.sin(ang) * r;
+    const deckY = deckY0 + (deckY1 - deckY0) * t;
+    const sp = new THREE.Mesh(new THREE.BoxGeometry(0.025, spindleH, 0.025), railMat);
+    sp.position.set((px - CX) * SC, deckY + railThick + spindleH / 2, (py - CZ) * SC);
+    sp.castShadow = true;
+    threeScene.add(sp); building3D.push(sp);
+  }
+}
+
+function stairBanisterDeckTop(floorIdx, fh, cxW, cyW, objs) {
+  let top = floorIdx * fh;
+  const gridSlabThick = 0.18;
+  for (const o of objs) {
+    if ((o.type !== 'grid' && o.type !== 'fgrid') || !o.hasSlab) continue;
+    if (cxW >= o.x && cxW <= o.x + o.w && cyW >= o.y && cyW <= o.y + o.h) {
+      top += gridSlabThick;
+      break;
+    }
+  }
+  return top;
+}
+
+function drawStairBanister2D(obj, s, sw, sh, isCirc) {
+  if (!obj.hasBanister) return;
+  ctx2.save();
+  ctx2.strokeStyle = '#888888';
+  ctx2.lineWidth = 1.5;
+  ctx2.setLineDash([3, 2]);
+  if (isCirc) {
+    const cx = s.x + sw / 2, cy = s.y + sh / 2;
+    const rOut = Math.min(sw, sh) / 2 * 0.98;
+    ctx2.beginPath();
+    ctx2.arc(cx, cy, rOut, 0, Math.PI * 2);
+    ctx2.stroke();
+  } else {
+    const inset = Math.max(2, 0.05 * PX_PER_M * state.zoom);
+    const stairD = obj.h / PX_PER_M;
+    const landingD = Math.min(stairD * 0.25, 1.2);
+    const runFrac = stairD > landingD ? (stairD - landingD) / stairD : 0.75;
+    const yRun = s.y + sh * runFrac;
+    ctx2.beginPath();
+    ctx2.moveTo(s.x + inset, s.y);
+    ctx2.lineTo(s.x + inset, yRun);
+    ctx2.moveTo(s.x + sw - inset, s.y);
+    ctx2.lineTo(s.x + sw - inset, yRun);
+    ctx2.moveTo(s.x + inset, yRun);
+    ctx2.lineTo(s.x + inset, s.y + sh);
+    ctx2.moveTo(s.x + sw - inset, yRun);
+    ctx2.lineTo(s.x + sw - inset, s.y + sh);
+    ctx2.moveTo(s.x + inset, s.y + sh);
+    ctx2.lineTo(s.x + sw - inset, s.y + sh);
+    ctx2.stroke();
+  }
+  ctx2.restore();
+}
+
+function buildStairBanisters3D(obj, SC, CX, CZ, objs) {
+  if (!obj.hasBanister) return;
+  const style = obj.banisterStyle || 'solid';
+  const banisterH = 1.1;
+  const railThick = 0.05;
+  const topRailY = (deck) => deck + banisterH - railThick / 2;
+  const botRailY = (deck) => deck + railThick / 2;
+  const col = '#888888';
+  const floors = obj.floors || 4;
+  const fh = obj.floorH || 3.2;
+  const riserH = 0.2;
+  const stepsPerFloor = Math.round(fh / riserH);
+  const riser = fh / stepsPerFloor;
+  const treadsThisFloor = Math.max(1, stepsPerFloor - 1);
+  const landingSpanDeg = 90;
+  const degPerStep = (360 - landingSpanDeg) / treadsThisFloor;
+  const insetPx = 0.05 * PX_PER_M;
+  const cxW = obj.x + obj.w / 2;
+  const cyW = obj.y + obj.h / 2;
+
+  if (obj.stairType === 'circular') {
+    const outerRpx = circularStairOuterR(obj);
+    let curAng = (obj.rotation || 0) * Math.PI / 180;
+
+    for (let f = 0; f < floors; f++) {
+      const floorBase = f * fh;
+      const entryDeck = f === 0 ? floorBase : stairBanisterDeckTop(f, fh, cxW, cyW, objs);
+      const climbA1 = curAng + treadsThisFloor * degPerStep * Math.PI / 180;
+      const lastTreadTop = circularStairTreadTopY(floorBase, treadsThisFloor - 1, riser);
+      const climbPts = circularStairRailPts(
+        cxW, cyW, outerRpx, curAng, climbA1, entryDeck, lastTreadTop,
+        topRailY, SC, CX, CZ, treadsThisFloor * 3
+      );
+      buildHandrailTube3D(climbPts, col);
+
+      if (style === 'spindle' || style === 'solid') {
+        const botPts = circularStairRailPts(
+          cxW, cyW, outerRpx, curAng, climbA1, entryDeck, lastTreadTop,
+          botRailY, SC, CX, CZ, treadsThisFloor * 3
+        );
+        buildHandrailTube3D(botPts, col, 0.022);
+        for (let s = 0; s < treadsThisFloor; s++) {
+          const a = curAng + (s + 1) * degPerStep * Math.PI / 180;
+          const treadTop = circularStairTreadTopY(floorBase, s, riser);
+          const px = cxW + Math.cos(a) * outerRpx;
+          const py = cyW + Math.sin(a) * outerRpx;
+          const spindleH = banisterH - 2 * railThick;
+          const spW = style === 'solid' ? 0.04 : 0.025;
+          const sp = new THREE.Mesh(
+            new THREE.BoxGeometry(spW, spindleH, spW),
+            getMat(col, 0.75)
+          );
+          sp.position.set(
+            (px - CX) * SC,
+            treadTop + railThick + spindleH / 2,
+            (py - CZ) * SC
+          );
+          sp.castShadow = true;
+          threeScene.add(sp); building3D.push(sp);
+        }
+      }
+
+      curAng = climbA1;
+      const deckTop = stairBanisterDeckTop(f + 1, fh, cxW, cyW, objs);
+      const landA1 = curAng + landingSpanDeg * Math.PI / 180;
+      const landPts = circularStairRailPts(
+        cxW, cyW, outerRpx, curAng, landA1, deckTop, deckTop,
+        topRailY, SC, CX, CZ, 10
+      );
+      buildHandrailTube3D(landPts, col);
+      if (style === 'spindle' || style === 'solid') {
+        const landBotPts = circularStairRailPts(
+          cxW, cyW, outerRpx, curAng, landA1, deckTop, deckTop,
+          botRailY, SC, CX, CZ, 10
+        );
+        buildHandrailTube3D(landBotPts, col, 0.022);
+      }
+      curAng = landA1;
+    }
+  } else {
+    const stairD = obj.h * SC;
+    const landingD = Math.min(stairD * 0.25, 1.2);
+    const runD_px = obj.h - landingD / SC;
+    const xL = obj.x + insetPx;
+    const xR = obj.x + obj.w - insetPx;
+    const yRunTop = obj.y + runD_px;
+    const yLandEnd = obj.y + obj.h;
+
+    for (let f = 0; f < floors; f++) {
+      const floorBase = f * fh;
+      const runTopElev = floorBase + stepsPerFloor * riserH;
+      const landingElev = (f + 1) * fh;
+      const runEndElev = Math.abs(runTopElev - landingElev) < 0.01 ? landingElev : runTopElev;
+      const entryDeck = f === 0 ? floorBase : landingElev - fh;
+      const runArgs = [
+        [{ x: xL, y: obj.y }, { x: xL, y: yRunTop }],
+        [{ x: xR, y: obj.y }, { x: xR, y: yRunTop }],
+      ];
+      runArgs.forEach(([p0, p1]) => {
+        buildSlopedBanisterSegment3D(p0, p1, entryDeck, runEndElev, banisterH, style, SC, CX, CZ, col);
+      });
+      const landSegs = [
+        [{ x: xL, y: yRunTop }, { x: xL, y: yLandEnd }],
+        [{ x: xR, y: yRunTop }, { x: xR, y: yLandEnd }],
+        [{ x: xL, y: yLandEnd }, { x: xR, y: yLandEnd }],
+      ];
+      landSegs.forEach(([p0, p1]) => {
+        buildSlopedBanisterSegment3D(p0, p1, landingElev, landingElev, banisterH, style, SC, CX, CZ, col);
+      });
     }
   }
 }
@@ -3179,11 +3783,11 @@ function buildCurtainSegment3D(p1, p2, deckY, wallH, colorHex, SC, CX, CZ) {
   building3D.push(group);
 }
 
-function buildSeparator3D(obj, planIdx, elevOffset, floorH, objs, SC, CX, CZ) {
+function buildSeparator3D(obj, planIdx, elevOffset, floorH, objs, SC, CX, CZ, level) {
   if (!obj.pts || obj.pts.length < 2) return;
   const kind = obj.kind || 'lightWall';
   const meta = separatorKindMeta(kind);
-  const deckY = separatorDeckY(obj, planIdx, elevOffset, objs);
+  const deckY = separatorDeckY(obj, planIdx, elevOffset, objs, level);
   const wallH = kind === 'banister' ? (meta.heightM || 1.1) : floorH;
   const col = obj.color || meta.color;
 
@@ -3211,14 +3815,23 @@ function buildSeparator3D(obj, planIdx, elevOffset, floorH, objs, SC, CX, CZ) {
   }
 }
 
-function buildAllSeparators3D(SC, CX, CZ, planBaseElevation) {
+function buildAllSeparators3D(SC, CX, CZ) {
+  const objs0 = state.plans[0].objects;
+  const floorH = buildingFloorH();
   state.plans.forEach((plan, planIdx) => {
-    const elevOffset = planIdx > 0 ? planBaseElevation(planIdx) : 0;
-    const rep = state.plans[0].objects.find(o => ['mass', 'wall', 'grid', 'fgrid', 'stair'].includes(o.type));
-    const floorH = rep ? (rep.floorH || 3.2) : 3.2;
-    const objs = planIdx === 0 ? state.plans[0].objects : state.plans[0].objects.concat(plan.objects);
-    plan.objects.filter(o => o.type === 'separator' && o.pts?.length >= 2).forEach(obj => {
-      buildSeparator3D(obj, planIdx, elevOffset, floorH, objs, SC, CX, CZ);
+    const buildOne = (obj, elevOffset, level) => {
+      if (!separatorVisibleIn3D(obj, planIdx, level, objs0, floorH)) return;
+      buildSeparator3D(obj, planIdx, elevOffset, floorH, objs0, SC, CX, CZ, level);
+    };
+    if (planIdx === 0) {
+      plan.objects.filter(o => o.type === 'separator' && o.pts?.length >= 2)
+        .forEach(obj => buildOne(obj, 0, 1));
+      return;
+    }
+    planSheetLevels(planIdx).forEach(level => {
+      const elevOffset = levelElevationM(level, floorH);
+      plan.objects.filter(o => o.type === 'separator' && o.pts?.length >= 2)
+        .forEach(obj => buildOne(obj, elevOffset, level));
     });
   });
 }
@@ -3764,6 +4377,36 @@ function usesFurnitureRotateHandles(obj) {
     (obj.type === 'furniture' && !isFurnitureScalable(obj)));
 }
 
+function findObjPlanIdx(obj) {
+  if (!obj) return state.currentPlan;
+  for (let i = 0; i < state.plans.length; i++) {
+    if (state.plans[i].objects.some(o => o.id === obj.id)) return i;
+  }
+  return state.currentPlan;
+}
+
+function findSelectedObj() {
+  if (!state.selected) return null;
+  for (const p of state.plans) {
+    const o = p.objects.find(x => x.id === state.selected);
+    if (o) return o;
+  }
+  return null;
+}
+
+function pointInStairBounds(sx, sy, obj, yOff) {
+  if (!obj || obj.type !== 'stair') return false;
+  const s = wts(obj.x, obj.y, yOff);
+  const sw = (obj.w || 10) * state.zoom;
+  const sh = (obj.h || 10) * state.zoom;
+  if (obj.stairType === 'circular') {
+    const cx = s.x + sw / 2, cy = s.y + sh / 2;
+    const rOut = Math.min(sw, sh) / 2 * 0.98;
+    return Math.hypot(sx - cx, sy - cy) <= rOut + 4;
+  }
+  return sx >= s.x && sx <= s.x + sw && sy >= s.y && sy <= s.y + sh;
+}
+
 function furnitureBoxScreen(obj, yOff) {
   const s = wts(obj.x, obj.y, yOff);
   const sw = obj.w * state.zoom, sh = obj.h * state.zoom;
@@ -3814,7 +4457,7 @@ function updateFurnitureRotateHandlesDOM(obj) {
 function updateHandlesDOM(sx, sy, sw, sh) {
   const cont = document.getElementById('handles-overlay');
   cont.innerHTML = '';
-  const obj = objects().find(o => o.id === state.selected);
+  const obj = findSelectedObj();
   if (!obj) return;
   if (usesFurnitureRotateHandles(obj)) return;
   // sx,sy passed in are already screen coords (from wts), so use directly
@@ -3846,6 +4489,29 @@ function updateHandlesDOM(sx, sy, sw, sh) {
     });
     cont.appendChild(el);
   });
+  if (obj.type === 'stair') {
+    const gcx = sx + sw / 2, gcy = sy + sh / 2;
+    const el = document.createElement('div');
+    el.className = 'rhandle furn-rot-handle';
+    el.style.left = gcx + 'px';
+    el.style.top = (sy - 14) + 'px';
+    el.style.pointerEvents = 'all';
+    el.title = 'Drag to rotate';
+    el.addEventListener('mousedown', ev => {
+      ev.preventDefault(); ev.stopPropagation();
+      document.body.classList.add('furn-rotate-dragging');
+      const r = planCanvas.getBoundingClientRect();
+      const msx = ev.clientX - r.left, msy = ev.clientY - r.top;
+      activeHandle = {
+        type: 'furnRotate',
+        obj,
+        gcx, gcy,
+        startMouseAngle: Math.atan2(msy - gcy, msx - gcx),
+        origRotation: obj.rotation || 0,
+      };
+    });
+    cont.appendChild(el);
+  }
 }
 
 function drawPreview() {
@@ -5343,22 +6009,48 @@ function pointInFurnitureContainer(containerObj, cxWorld, cyWorld) {
   return true;
 }
 
-function furnitureFloorY(obj, planIdx, elevOffset) {
+function furnitureFloorY(obj, planIdx, elevOffset, level) {
   const cx = obj.x + obj.w / 2;
   const cy = obj.y + obj.h / 2;
-  const baseY = planIdx > 0 ? elevOffset : 0;
-  let floorY = baseY;
-  const containers = planIdx > 0
+  const fh = buildingFloorH();
+  const bLevel = level != null ? level : (planIdx > 0 ? Math.round(elevOffset / fh) + 1 : 1);
+  const floorIdx = bLevel - 1;
+  let floorY = planIdx > 0 ? elevOffset : 0;
+
+  function applyContainer(containerObj, fromPlan0) {
+    if (!['slab', 'grid', 'fgrid', 'mass', 'wall'].includes(containerObj.type)) return;
+    if (containerObj === obj) return;
+    if (!pointInFurnitureContainer(containerObj, cx, cy)) return;
+    const fl = containerObj.floors || 1;
+    if (floorIdx >= fl) return;
+
+    if (containerObj.type === 'slab') {
+      const top = fromPlan0 ? floorIdx * fh + 0.3 : elevOffset + 0.3;
+      floorY = Math.max(floorY, top);
+    } else if ((containerObj.type === 'grid' || containerObj.type === 'fgrid') && containerObj.hasSlab) {
+      const top = fromPlan0
+        ? (floorIdx > 0 ? floorIdx * fh + 0.18 : 0)
+        : elevOffset + 0.18;
+      floorY = Math.max(floorY, top);
+    } else if (containerObj.type === 'mass' || containerObj.type === 'wall') {
+      const top = fromPlan0
+        ? (floorIdx > 0 ? floorIdx * fh + 0.08 : 0)
+        : elevOffset;
+      floorY = Math.max(floorY, top);
+    } else {
+      const top = fromPlan0
+        ? (floorIdx > 0 ? floorIdx * fh : 0)
+        : elevOffset;
+      floorY = Math.max(floorY, top);
+    }
+  }
+
+  const localObjs = planIdx > 0
     ? (state.plans[planIdx]?.objects || [])
     : state.plans[0].objects;
-  for (const containerObj of containers) {
-    if (!['slab', 'grid', 'fgrid'].includes(containerObj.type)) continue;
-    if (containerObj === obj) continue;
-    if (!pointInFurnitureContainer(containerObj, cx, cy)) continue;
-    const deckY = planIdx > 0 ? elevOffset : (containerObj.baseLevel || 0);
-    const topM = containerObj.type === 'slab' ? deckY + 0.3 : deckY;
-    if (topM > floorY) floorY = topM;
-  }
+  localObjs.forEach(c => applyContainer(c, false));
+  if (planIdx > 0) state.plans[0].objects.forEach(c => applyContainer(c, true));
+
   return floorY;
 }
 
@@ -5378,22 +6070,22 @@ function rebuild3D() {
   const CX = PLAN_W / 2;  // half of PLAN_W — horizontal centre
   const CZ = PLAN_H / 2;  // half of PLAN_H — depth centre
 
-  // Each plan represents one floor level.
-  // Plan 01 (idx 0) = ground floor (elevation 0).
-  // Plan 02 (idx 1) = 1 floor up, Plan 03 = 2 floors up, etc.
-  // Elevation = planIdx × floorH from Plan 01's representative object.
-  function planBaseElevation(planIdx) {
-    if (planIdx === 0) return 0;
-    const rep = state.plans[0].objects.find(o => ['mass','wall','grid','stair'].includes(o.type));
-    const floorH = rep ? (rep.floorH || 3.2) : 3.2;
-    return planIdx * floorH;
-  }
+  // Each plan sheet maps to one or more building levels (see planSheetLevels).
+  // Plan 01 (idx 0) = ground floor (level 1, elevation 0).
+  const floorH = buildingFloorH();
 
   // Only Plan 01 objects drive the primary massing — upper plans add furnishings/details
   const objs = state.plans[0].objects;
   // Collect all plan objects with their elevation offsets for furniture/slabs on upper floors
   const allPlanObjs = state.plans.flatMap((p, pidx) =>
-    pidx === 0 ? [] : p.objects.map(o => ({ obj: o, elevOffset: planBaseElevation(pidx), planIdx: pidx }))
+    pidx === 0 ? [] : planSheetLevels(pidx).flatMap(level =>
+      p.objects.map(o => ({
+        obj: o,
+        elevOffset: levelElevationM(level, floorH),
+        planIdx: pidx,
+        level,
+      }))
+    )
   );
 
   objs.forEach(obj => {
@@ -5790,7 +6482,7 @@ function rebuild3D() {
           return top;
         }
 
-        let curAng = 0;
+        let curAng = (obj.rotation || 0) * Math.PI / 180;
         let curH   = 0;
         const WIND = 1;
 
@@ -5845,6 +6537,7 @@ function rebuild3D() {
           threeScene.add(landing); building3D.push(landing);
         }
       }
+      if (obj.hasBanister) buildStairBanisters3D(obj, SC, CX, CZ, objs);
     }
 
     // ── FURNITURE GROUP ──
@@ -5892,12 +6585,12 @@ function rebuild3D() {
 
         const k = p.kind;
         if (k === 'chair') {
-          // Seat (flat), backrest (upright at +Z back edge), 4 legs
+          // Seat (flat), backrest (upright at +Z back edge), 4 square legs
           pBox(pw*0.9, 0.06, pd*0.9, pCol, 0, 0.42, 0);
           pBox(pw*0.9, 0.45, 0.06, pCol, 0, 0.45, pd*0.45-0.03);
-          const lh=0.42;
+          const lh=0.42, legS=0.044;
           [[-pw*0.4,pd*0.4],[pw*0.4,pd*0.4],
-           [-pw*0.4,-pd*0.4],[pw*0.4,-pd*0.4]].forEach(([ox,oz])=>pCyl(0.022,lh,dark,ox,0,oz));
+           [-pw*0.4,-pd*0.4],[pw*0.4,-pd*0.4]].forEach(([ox,oz])=>pBox(legS,lh,legS,pCol,ox,0,oz));
         } else if (k === 'stool') {
           appendAaltoStoolMeshes(Math.min(pw, pd) / 2, pCol, (mesh, lx, ly, lz, legAng) => {
             const off = rotOffset(lx, lz);
@@ -5909,10 +6602,12 @@ function rebuild3D() {
           });
         } else if (k === 'desk' || k === 'counter') {
           pBox(pw,0.04,pd,pCol,0,0.74,0);
-          [[-pw/2+0.04,pd/2-0.04],[pw/2-0.04,pd/2-0.04],[-pw/2+0.04,-pd/2+0.04],[pw/2-0.04,-pd/2+0.04]].forEach(([ox,oz])=>pCyl(0.025,0.74,dark,ox,0,oz));
+          const legS=0.05;
+          [[-pw/2+0.04,pd/2-0.04],[pw/2-0.04,pd/2-0.04],[-pw/2+0.04,-pd/2+0.04],[pw/2-0.04,-pd/2+0.04]].forEach(([ox,oz])=>pBox(legS,0.74,legS,pCol,ox,0,oz));
         } else if (k === 'table4' || k === 'table6') {
           pBox(pw*0.9,0.04,pd*0.9,pCol,0,0.74,0);
-          [[-pw/2+0.07,pd/2-0.07],[pw/2-0.07,pd/2-0.07],[-pw/2+0.07,-pd/2+0.07],[pw/2-0.07,-pd/2+0.07]].forEach(([ox,oz])=>pCyl(0.03,0.74,dark,ox,0,oz));
+          const legS=0.05;
+          [[-pw/2+0.07,pd/2-0.07],[pw/2-0.07,pd/2-0.07],[-pw/2+0.07,-pd/2+0.07],[pw/2-0.07,-pd/2+0.07]].forEach(([ox,oz])=>pBox(legS,0.74,legS,pCol,ox,0,oz));
         } else if (k === 'tableRnd') {
           appendAaltoRoundTableMeshes(Math.min(pw, pd) / 2, pCol, (mesh, lx, ly, lz, legAng) => {
             const off = rotOffset(lx, lz);
@@ -5985,13 +6680,13 @@ function rebuild3D() {
       }
 
       if (k === 'chair') {
-        // Seat (flat), backrest (upright at +Z back edge), 4 legs
+        // Seat (flat), backrest (upright at +Z back edge), 4 square legs
         fBox(fw*0.9, 0.06, fd*0.9, fCol, 0, 0.42, 0);
         fBox(fw*0.9, 0.45, 0.06, fCol, 0, 0.45, fd*0.45-0.03);
-        const lh=0.42;
+        const lh=0.42, legS=0.044;
         [[-fw*0.4,fd*0.4],[fw*0.4,fd*0.4],
          [-fw*0.4,-fd*0.4],[fw*0.4,-fd*0.4]].forEach(([ox,oz])=>
-          fCyl(0.022,lh,darkCol,ox,0,oz));
+          fBox(legS,lh,legS,fCol,ox,0,oz));
       } else if (k === 'stool') {
         appendAaltoStoolMeshes(Math.min(fw, fd) / 2, fCol, (mesh, lx, ly, lz, legAng) => {
           mesh.position.set(lx, ly, lz);
@@ -6012,13 +6707,15 @@ function rebuild3D() {
         fBox(0.08, 0.28, fd, fCol,  fw/2-0.04, 0.38, 0); // right arm
       } else if (k === 'desk' || k === 'counter') {
         fBox(fw, 0.04, fd, fCol, 0, 0.74, 0); // top
+        const legS=0.05;
         [[-fw/2+0.04,0],[fw/2-0.04,0],[-fw/2+0.04,fd/2-0.04],[fw/2-0.04,fd/2-0.04]].forEach(([ox,oz])=>
-          fCyl(0.025,0.74,darkCol,ox,0,oz));
+          fBox(legS,0.74,legS,fCol,ox,0,oz));
       } else if (k === 'table4' || k === 'table6') {
         fBox(fw*0.9, 0.04, fd*0.9, fCol, 0, 0.74, 0);
+        const legS=0.05;
         [[-fw/2+0.07,fd/2-0.07],[fw/2-0.07,fd/2-0.07],
          [-fw/2+0.07,-fd/2+0.07],[fw/2-0.07,-fd/2+0.07]].forEach(([ox,oz])=>
-          fCyl(0.03,0.74,darkCol,ox,0,oz));
+          fBox(legS,0.74,legS,fCol,ox,0,oz));
       } else if (k === 'tableRnd') {
         appendAaltoRoundTableMeshes(Math.min(fw, fd) / 2, fCol, (mesh, lx, ly, lz, legAng) => {
           mesh.position.set(lx, ly, lz);
@@ -6236,7 +6933,7 @@ function rebuild3D() {
 
   // ── UPPER PLAN OBJECTS at their floor elevation ──
   // Uses same furnGroup 3D rendering as Plan 01, offset to the correct floor elevation.
-  allPlanObjs.forEach(({ obj, elevOffset, planIdx }) => {
+  allPlanObjs.forEach(({ obj, elevOffset, planIdx, level }) => {
     if (!['furniture','furnitureGroup','slab','mass','grid'].includes(obj.type)) return;
 
     const fw = obj.w * SC, fd = obj.h * SC;
@@ -6291,7 +6988,7 @@ function rebuild3D() {
 
     // furniture / furnitureGroup — sit on floor deck or upper slab
     const furnGroup = new THREE.Group();
-    const floorY = furnitureFloorY(obj, planIdx, elevOffset);
+    const floorY = furnitureFloorY(obj, planIdx, elevOffset, level);
     furnGroup.position.set(fcx, floorY, fcz);
     furnGroup.rotation.y = -((obj.rotation || 0) * Math.PI / 180);
     const fk = obj.kind || 'desk';
@@ -6351,13 +7048,13 @@ function rebuild3D() {
         }
 
         if (pk === 'chair') {
-          // Seat (flat), backrest (upright at +Z back edge), 4 legs
+          // Seat (flat), backrest (upright at +Z back edge), 4 square legs
           rbox(pw*0.9, 0.06, ph2*0.9, pCol, 0, 0.42, 0);
           rbox(pw*0.9, 0.45, 0.06, pCol, 0, 0.45, ph2*0.45-0.03);
-          const lh=0.42;
+          const lh=0.42, legS=0.044;
           [[-pw*0.4,ph2*0.4],[pw*0.4,ph2*0.4],
            [-pw*0.4,-ph2*0.4],[pw*0.4,-ph2*0.4]].forEach(([lx,lz])=>
-            rcyl(0.022,lh,darkCol2,lx,0,lz));
+            rbox(legS,lh,legS,pCol,lx,0,lz));
         } else if (pk === 'tableRnd') {
           appendAaltoRoundTableMeshes(Math.min(pw, ph2) / 2, pCol, (mesh, lx, ly, lz, legAng) => {
             const p = rot(lx, lz);
@@ -6368,11 +7065,12 @@ function rebuild3D() {
             addUpperMesh(mesh);
             furnGroup.add(mesh);
           });
-        } else if (pk === 'desk' || pk === 'table' || pk === 'table4' || pk === 'table6') {
+        } else if (pk === 'desk' || pk === 'table' || pk === 'table4' || pk === 'table6' || pk === 'counter') {
           rbox(pw, 0.04, ph2, pCol, 0, 0.74, 0);
+          const legS=0.05;
           [[-pw/2+0.05,ph2/2-0.05],[pw/2-0.05,ph2/2-0.05],
            [-pw/2+0.05,-ph2/2+0.05],[pw/2-0.05,-ph2/2+0.05]
-          ].forEach(([lx,lz]) => rcyl(0.025, 0.74, darkCol2, lx, 0, lz));
+          ].forEach(([lx,lz]) => rbox(legS, 0.74, legS, pCol, lx, 0, lz));
         } else if (pk === 'sofa2' || pk === 'sofa3' || pk === 'armchair' || pk === 'sofa') {
           rbox(pw, 0.06, ph2*0.65, pCol, 0, 0.42, ph2*0.07);
           rbox(pw, 0.55, 0.1, pCol, 0, 0.42, -ph2*0.32);
@@ -6396,14 +7094,16 @@ function rebuild3D() {
       if (k === 'chair') {
         box2(fw*0.9, 0.06, fd*0.9, fCol, 0, 0.42, 0);
         box2(fw*0.9, 0.45, 0.06, fCol, 0, 0.45, fd*0.45-0.03);
+        const legS=0.044;
         [[-fw*0.4,fd*0.4],[fw*0.4,fd*0.4],
          [-fw*0.4,-fd*0.4],[fw*0.4,-fd*0.4]].forEach(([ox,oz]) =>
-          cyl2(0.022, 0.42, darkCol2, ox, 0, oz));
+          box2(legS, 0.42, legS, fCol, ox, 0, oz));
       } else if (k === 'desk' || k === 'counter' || k === 'table4' || k === 'table6') {
         box2(fw, 0.04, fd, fCol, 0, 0.74, 0);
+        const legS=0.05;
         [[-fw/2+0.05,fd/2-0.05],[fw/2-0.05,fd/2-0.05],
          [-fw/2+0.05,-fd/2+0.05],[fw/2-0.05,-fd/2+0.05]
-        ].forEach(([ox,oz]) => cyl2(0.025, 0.74, darkCol2, ox, 0, oz));
+        ].forEach(([ox,oz]) => box2(legS, 0.74, legS, fCol, ox, 0, oz));
       } else if (k === 'tableRnd') {
         appendAaltoRoundTableMeshes(Math.min(fw, fd) / 2, fCol, (mesh, lx, ly, lz, legAng) => {
           mesh.position.set(lx, ly, lz);
@@ -6439,7 +7139,7 @@ function rebuild3D() {
 
   // ── MODULE 3D — extrude connected module shapes onto building facades ──
   buildAllLandscape3D(SC, CX, CZ);
-  buildAllSeparators3D(SC, CX, CZ, planBaseElevation);
+  buildAllSeparators3D(SC, CX, CZ);
   buildModules3D(SC, CX, CZ);
 
   applyViewportShadows();
@@ -7039,7 +7739,7 @@ function buildModules3D(SC, CX, CZ) {
         if (tileY >= totalH) continue;
 
         const cpi = connPlanIdx(conn);
-        if (cpi > 0 && row !== cpi) continue;
+        if (!moduleConnectorTilesRow(conn, row)) continue;
         if (cpi === 0 && facadeTileOverridden(planObj.id, faceDir, row, bayPick?.index ?? null)) continue;
 
         // Per-bay connectors on ground floor only affect row 0
@@ -7254,14 +7954,36 @@ function getCanvasPos(e) {
 let marqueeActive = false;
 let marqueeStart = null;
 let marqueeEnd = null;
+const MARQUEE_MIN_DRAG = 8; // px — below this, treat as click (deselect), not marquee pick
 let multiDragPending = null; // shift+click: drag only after move threshold
 
 function isShiftAdd(e) {
   return !!(e && (e.shiftKey || state.shiftDown));
 }
 
+function hitTestSectionCutObjects(sx, sy) {
+  if (state.currentPlan === 0) return [];
+  const planIdx = state.currentPlan;
+  const yOff = planOriginY(planIdx);
+  const hits = [];
+  for (let i = state.plans[0].objects.length - 1; i >= 0; i--) {
+    const obj = state.plans[0].objects[i];
+    if (!sectionCutVisibleOnPlan(obj, planIdx)) continue;
+    if (obj.type === 'stair') {
+      if (pointInStairBounds(sx, sy, obj, yOff)) hits.push(obj);
+    } else if (obj.x != null && pointInObjectBounds(sx, sy, obj, yOff)) {
+      hits.push(obj);
+    }
+  }
+  return hits;
+}
+
 function hitTestSelect(sx, sy, shiftAdd) {
   let hits = hitTestAll(sx, sy);
+  if (state.currentPlan > 0) {
+    const cutHits = hitTestSectionCutObjects(sx, sy);
+    if (cutHits.length) hits = [...cutHits, ...hits.filter(h => !cutHits.includes(h))];
+  }
   const primary = hits.filter(o => o.type !== 'landscape');
   if (primary.length) hits = primary;
   if (!shiftAdd || hits.length > 0) return hits;
@@ -7281,9 +8003,8 @@ function startMarquee(sx, sy, addToSelection = false) {
   const el = document.getElementById('marquee-rect');
   if (el) {
     el.classList.remove('crossing');
-    el.style.display = 'block';
+    el.style.display = 'none';
   }
-  updateMarqueeEl();
 }
 
 function updateMarqueeEl() {
@@ -7336,6 +8057,7 @@ function objectScreenBounds(obj, yOff) {
 }
 
 function pointInObjectBounds(sx, sy, obj, yOff) {
+  if (obj?.type === 'stair') return pointInStairBounds(sx, sy, obj, yOff);
   const b = objectScreenBounds(obj, yOff);
   if (!b) return false;
   return sx >= b.x && sx <= b.x + b.w && sy >= b.y && sy <= b.y + b.h;
@@ -7384,6 +8106,88 @@ function clearMultiSelection() {
   document.getElementById('multi-popup')?.classList.remove('show');
 }
 
+function clearConnectorSelection() {
+  selectedConnectors = [];
+}
+
+function clearAllPlanSelection() {
+  clearMultiSelection();
+  clearConnectorSelection();
+}
+
+function isConnectorSelected(modIdx, connIdx) {
+  return selectedConnectors.some(c => c.modIdx === modIdx && c.connIdx === connIdx);
+}
+
+function connectorScreenLine(modIdx, conn) {
+  const pi = connPlanIdx(conn);
+  const r = typeof modSheetRects === 'function' ? modSheetRects(modIdx, pi) : null;
+  const obj = findPlanObject(conn.planObjId);
+  if (!r || !obj) return null;
+  const gapW = r.sheet.x - PLAN_W;
+  const anchorX = r.sheet.x - gapW / 3;
+  const anchorWorld = worldToScreen(anchorX, r.sheet.y + r.sheet.h / 2);
+  const p = facadeConnectorScreenPos(obj, conn.faceDir, pi);
+  return { mhx: anchorWorld.x, mhy: anchorWorld.y, ax: p.sx, ay: p.sy };
+}
+
+function pointInMarquee(px, py, mx0, my0, mx1, my1) {
+  return px >= mx0 && px <= mx1 && py >= my0 && py <= my1;
+}
+
+function segmentIntersectsMarquee(x1, y1, x2, y2, mx0, my0, mx1, my1) {
+  if (pointInMarquee(x1, y1, mx0, my0, mx1, my1) || pointInMarquee(x2, y2, mx0, my0, mx1, my1)) return true;
+  const edges = [
+    [mx0, my0, mx1, my0], [mx1, my0, mx1, my1], [mx1, my1, mx0, my1], [mx0, my1, mx0, my0],
+  ];
+  for (const [ex0, ey0, ex1, ey1] of edges) {
+    if (segmentsIntersect(x1, y1, x2, y2, ex0, ey0, ex1, ey1)) return true;
+  }
+  return false;
+}
+
+function segmentsIntersect(x1, y1, x2, y2, x3, y3, x4, y4) {
+  const d = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+  if (Math.abs(d) < 1e-9) return false;
+  const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / d;
+  const u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / d;
+  return t >= 0 && t <= 1 && u >= 0 && u <= 1;
+}
+
+function connectorInMarquee(modIdx, connIdx, mx0, my0, mx1, my1, crossing) {
+  const mod = state.modules[modIdx];
+  const conn = mod?.connectors?.[connIdx];
+  if (!conn) return false;
+  const line = connectorScreenLine(modIdx, conn);
+  if (!line) return false;
+  const { mhx, mhy, ax, ay } = line;
+  return crossing
+    ? segmentIntersectsMarquee(mhx, mhy, ax, ay, mx0, my0, mx1, my1)
+    : pointInMarquee(mhx, mhy, mx0, my0, mx1, my1) && pointInMarquee(ax, ay, mx0, my0, mx1, my1);
+}
+
+function pickConnectorsInMarquee(mx0, my0, mx1, my1, crossing) {
+  const picked = [];
+  (state.modules || []).forEach((mod, modIdx) => {
+    (mod.connectors || []).forEach((_, connIdx) => {
+      if (connectorInMarquee(modIdx, connIdx, mx0, my0, mx1, my1, crossing)) {
+        picked.push({ modIdx, connIdx });
+      }
+    });
+  });
+  return picked;
+}
+
+function mergeConnectorSelection(add, picked) {
+  if (!add) return picked.slice();
+  const keys = new Set(selectedConnectors.map(c => `${c.modIdx}:${c.connIdx}`));
+  picked.forEach(c => keys.add(`${c.modIdx}:${c.connIdx}`));
+  return [...keys].map(k => {
+    const [modIdx, connIdx] = k.split(':').map(Number);
+    return { modIdx, connIdx };
+  });
+}
+
 function finishMarquee() {
   const el = document.getElementById('marquee-rect');
   if (el) {
@@ -7396,9 +8200,10 @@ function finishMarquee() {
   const mx1 = Math.max(marqueeStart.sx, marqueeEnd.sx);
   const my1 = Math.max(marqueeStart.sy, marqueeEnd.sy);
 
-  // Only trigger if dragged a meaningful distance
-  if ((mx1 - mx0) < 4 && (my1 - my0) < 4) {
+  // Click without meaningful drag — keep deselection from mousedown, don't re-pick
+  if (Math.hypot(mx1 - mx0, my1 - my0) < MARQUEE_MIN_DRAG) {
     marqueeActive = false; marqueeStart = null; marqueeEnd = null;
+    draw2D();
     return;
   }
 
@@ -7411,31 +8216,44 @@ function finishMarquee() {
       : objectContainedInMarquee(obj, mx0, my0, mx1, my1, yOff);
   }).map(o => o.id);
 
+  const connPicked = pickConnectorsInMarquee(mx0, my0, mx1, my1, crossing);
+
   if (marqueeStart.add) {
     const set = new Set(multiSelected);
     picked.forEach(id => set.add(id));
     multiSelected = [...set];
+    selectedConnectors = mergeConnectorSelection(true, connPicked);
   } else {
     multiSelected = picked;
+    selectedConnectors = connPicked;
   }
 
   marqueeActive = false; marqueeStart = null; marqueeEnd = null;
 
-  if (multiSelected.length > 0) {
+  if (multiSelected.length > 0 || selectedConnectors.length > 0) {
     state.selected = null;
-    showMultiPopup(multiSelected.length);
+    showMultiPopup(multiSelected.length, selectedConnectors.length);
   } else {
     document.getElementById('multi-popup')?.classList.remove('show');
   }
   draw2D();
 }
 
-function showMultiPopup(count) {
+function showMultiPopup(objectCount, connectorCount = 0) {
   const popup = document.getElementById('multi-popup');
   if (!popup) return;
   document.getElementById('ctx-toolbar')?.classList.remove('show');
   popup.classList.add('show');
-  document.getElementById('multi-count').textContent = count + ' object' + (count !== 1 ? 's' : '');
+  const parts = [];
+  if (objectCount > 0) parts.push(objectCount + ' object' + (objectCount !== 1 ? 's' : ''));
+  if (connectorCount > 0) parts.push(connectorCount + ' connection' + (connectorCount !== 1 ? 's' : ''));
+  document.getElementById('multi-count').textContent = parts.join(' · ') || '0 selected';
+  const hint = popup.querySelector('.multi-hint');
+  if (hint) {
+    if (connectorCount > 0 && objectCount === 0) hint.textContent = 'Delete to remove connections';
+    else if (connectorCount > 0) hint.textContent = 'Delete to remove · drag objects to move';
+    else hint.textContent = 'Drag to move';
+  }
   updateMultiPopupUI();
 }
 
@@ -7443,6 +8261,52 @@ function deleteMultiSelected() {
   historySnapshot();
   plan().objects = objects().filter(o => !multiSelected.includes(o.id));
   clearMultiSelection();
+  draw2D(); rebuild3D();
+}
+
+function deleteSelectedConnectors() {
+  if (!selectedConnectors.length) return;
+  historySnapshot();
+  const byMod = {};
+  selectedConnectors.forEach(({ modIdx, connIdx }) => {
+    if (!byMod[modIdx]) byMod[modIdx] = [];
+    byMod[modIdx].push(connIdx);
+  });
+  Object.entries(byMod).forEach(([mi, indices]) => {
+    const mod = state.modules[Number(mi)];
+    if (!mod?.connectors) return;
+    [...new Set(indices)].sort((a, b) => b - a).forEach(ci => mod.connectors.splice(ci, 1));
+  });
+  clearConnectorSelection();
+  _overlayStructureKey = '';
+  draw2D(); rebuild3D();
+}
+
+function deleteMarqueeSelection() {
+  const hasObj = multiSelected.length > 0;
+  const hasConn = selectedConnectors.length > 0;
+  if (!hasObj && !hasConn) return;
+  historySnapshot();
+  if (hasObj) {
+    plan().objects = objects().filter(o => !multiSelected.includes(o.id));
+    multiSelected = [];
+  }
+  if (hasConn) {
+    const byMod = {};
+    selectedConnectors.forEach(({ modIdx, connIdx }) => {
+      if (!byMod[modIdx]) byMod[modIdx] = [];
+      byMod[modIdx].push(connIdx);
+    });
+    Object.entries(byMod).forEach(([mi, indices]) => {
+      const mod = state.modules[Number(mi)];
+      if (!mod?.connectors) return;
+      [...new Set(indices)].sort((a, b) => b - a).forEach(ci => mod.connectors.splice(ci, 1));
+    });
+    selectedConnectors = [];
+  }
+  multiDragPending = null;
+  document.getElementById('multi-popup')?.classList.remove('show');
+  _overlayStructureKey = '';
   draw2D(); rebuild3D();
 }
 
@@ -7534,16 +8398,21 @@ function updateMultiPopupUI() {
   const colorWrap = document.getElementById('multi-color-wrap');
   const colorDot = document.getElementById('multi-color-dot');
   const countEl = document.getElementById('multi-count');
-  if (!meta) {
+  if (!meta && selectedConnectors.length === 0) {
     if (typeLbl) typeLbl.style.display = 'none';
     if (colorWrap) colorWrap.style.display = 'none';
     return;
   }
   if (countEl) {
-    countEl.textContent = meta.count + ' object' + (meta.count !== 1 ? 's' : '');
+    const parts = [];
+    if (meta?.count) parts.push(meta.count + ' object' + (meta.count !== 1 ? 's' : ''));
+    if (selectedConnectors.length > 0) {
+      parts.push(selectedConnectors.length + ' connection' + (selectedConnectors.length !== 1 ? 's' : ''));
+    }
+    countEl.textContent = parts.join(' · ');
   }
   if (typeLbl) {
-    if (meta.sameType) {
+    if (meta?.sameType) {
       const name = meta.kindLabel || multiObjectTypeLabel(meta.objs[0]);
       typeLbl.textContent = name;
       typeLbl.style.display = 'inline';
@@ -7552,7 +8421,7 @@ function updateMultiPopupUI() {
     }
   }
   if (colorWrap && colorDot) {
-    if (meta.colorable) {
+    if (meta?.colorable) {
       colorWrap.style.display = 'flex';
       colorDot.style.background = meta.sharedColor || '#cccccc';
       colorDot.title = meta.sharedColor ? 'Change colour on all selected' : 'Mixed colours — pick to apply to all';
@@ -7671,7 +8540,10 @@ planCanvas.addEventListener('mousedown', e => {
   // Furniture placement: click+drag to define an array marquee, release to fill.
   // A click without dragging (≤6px) places a single item.
   if (state.pendingFurniture) {
-    state.furnArrayAnchor = { sx, sy };
+    const planIdx = getPlanAtScreenPos(sx, sy);
+    if (planIdx === null) return;
+    if (planIdx !== state.currentPlan) switchPlan(planIdx);
+    state.furnArrayAnchor = { sx, sy, planIdx };
     state.furnDragCur = { sx, sy };
     planCanvas.style.cursor = 'crosshair';
     updateFurnMarqueeEl();
@@ -7745,7 +8617,9 @@ planCanvas.addEventListener('mousedown', e => {
       }
 
       state.selected = nextHit.id;
-      clearMultiSelection();
+      const objPlan = findObjPlanIdx(nextHit);
+      if (objPlan !== state.currentPlan) switchPlan(objPlan);
+      clearAllPlanSelection();
       if (nextHit.type === 'separator' || nextHit.type === 'landscape') {
         const yOff = planOriginY(state.currentPlan);
         const ptIdx = hitSeparatorPoint(nextHit, sx, sy, yOff, 14);
@@ -7776,11 +8650,16 @@ planCanvas.addEventListener('mousedown', e => {
       showPropsPanel(nextHit);
       draw2D();
     } else {
-      // click on empty: marquee select (drag) or switch plan (click)
+      // click on empty: deselect (click) or marquee select (drag)
       state.selected = null;
+      hidePopups();
       const clickedPlan = getPlanAtScreenPos(sx, sy);
-      if (clickedPlan !== null && clickedPlan !== state.currentPlan) { switchPlan(clickedPlan); return; }
-      if (!shiftAdd) clearMultiSelection();
+      if (clickedPlan !== null && clickedPlan !== state.currentPlan) {
+        if (!shiftAdd) clearAllPlanSelection();
+        switchPlan(clickedPlan);
+        return;
+      }
+      if (!shiftAdd) clearAllPlanSelection();
       startMarquee(sx, sy, shiftAdd);
       draw2D();
     }
@@ -7790,12 +8669,15 @@ planCanvas.addEventListener('mousedown', e => {
   if (state.tool === 'marquee') {
     state.selected = null;
     const shiftAdd = isShiftAdd(e);
-    if (!shiftAdd) clearMultiSelection();
+    if (!shiftAdd) clearAllPlanSelection();
     startMarquee(sx, sy, shiftAdd);
     return;
   }
 
-  // Drawing tools: start draw (coords relative to current plan)
+  // Drawing tools: start draw (coords relative to clicked plan sheet)
+  const drawPlanIdx = getPlanAtScreenPos(sx, sy);
+  if (drawPlanIdx === null) return;
+  if (drawPlanIdx !== state.currentPlan) switchPlan(drawPlanIdx);
   const baseY = planOriginY(state.currentPlan);
   const rawW = screenToWorld(sx, sy);
 
@@ -7906,6 +8788,13 @@ window.addEventListener('keydown', e => {
 
   if (inInput) return; // stop here — don't trigger tool shortcuts or delete
 
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) {
+    const lb = document.getElementById('render-lightbox');
+    if (!lb || lb.style.display === 'none') {
+      if (tryNudgeSelectionArrow(e.code)) { e.preventDefault(); return; }
+    }
+  }
+
   if (e.code === 'Space') { spaceDown = true; planCanvas.style.cursor = 'grab'; }
   if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') state.shiftDown = true;
   if (e.code === 'KeyV') setTool('select');
@@ -7934,12 +8823,22 @@ window.addEventListener('keydown', e => {
       draw2D();
       return;
     }
-    state.selected = null; clearMultiSelection();
+    state.selected = null;
+    clearAllPlanSelection();
     hidePopups(); draw2D();
   }
   if (e.code === 'Delete' || e.code === 'Backspace') {
-    if (multiSelected.length > 0) deleteMultiSelected();
-    else deleteSelected();
+    if (selectedConnectors.length && multiSelected.length) {
+      e.preventDefault();
+      deleteMarqueeSelection();
+    } else if (selectedConnectors.length) {
+      e.preventDefault();
+      deleteSelectedConnectors();
+    } else if (multiSelected.length > 0) {
+      deleteMultiSelected();
+    } else {
+      deleteSelected();
+    }
   }
 });
 window.addEventListener('keyup', e => {
@@ -8042,6 +8941,16 @@ function getPlanAtScreenPos(sx, sy) {
   return null;
 }
 
+function clampScreenToPlanSheet(sx, sy, planIdx) {
+  const yOff = planOriginY(planIdx);
+  const bs = wts(0, 0, yOff);
+  const pw = PLAN_W * state.zoom, ph = PLAN_H * state.zoom;
+  return {
+    sx: Math.max(bs.x, Math.min(bs.x + pw, sx)),
+    sy: Math.max(bs.y, Math.min(bs.y + ph, sy)),
+  };
+}
+
 function hitTest(sx, sy) {
   const hits = hitTestAll(sx, sy);
   return hits.length > 0 ? hits[0] : null;
@@ -8059,6 +8968,8 @@ function hitTestAll(sx, sy) {
     if (obj.type === 'circle') {
       const c = wts(obj.cx != null ? obj.cx : (obj.x + obj.r), obj.cy != null ? obj.cy : (obj.y + obj.r), yOff);
       if (Math.hypot(sx - c.x, sy - c.y) <= (obj.r || 10) * state.zoom) hits.push(obj);
+    } else if (obj.type === 'stair') {
+      if (pointInStairBounds(sx, sy, obj, yOff)) hits.push(obj);
     } else if (obj.x != null) {
       const s = wts(obj.x, obj.y, yOff);
       const sw = (obj.w || 10) * state.zoom;
@@ -8180,6 +9091,12 @@ function syncStairToolbarSummary(obj) {
     const outerDiaM = Math.min(obj.w, obj.h) / 48;
     innerInput.value = (obj.innerDia != null ? obj.innerDia : +(outerDiaM * 0.4).toFixed(2));
   }
+  const banCb = gel('stair-banister');
+  const banWrap = gel('stair-banister-style-wrap');
+  const banStyle = gel('stair-banister-style');
+  if (banCb && obj) banCb.checked = !!obj.hasBanister;
+  if (banWrap) banWrap.style.display = obj?.hasBanister ? '' : 'none';
+  if (banStyle && obj) banStyle.value = obj.banisterStyle || 'solid';
 }
 
 function gel(id) { return document.getElementById(id); }
@@ -8633,6 +9550,19 @@ function openFurniturePicker() {
   }
 }
 
+function beginFurniturePlacement(item) {
+  if (grassDraw) cancelGrassDraw();
+  if (sepDraw) cancelSepDraw();
+  state.pendingFurniture = item;
+  state.tool = 'furniture';
+  state.furnArrayAnchor = null;
+  state.furnDragCur = null;
+  hideFurnMarqueeEl();
+  document.querySelectorAll('.tool-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('t-stamp')?.classList.add('active');
+  planCanvas.style.cursor = 'cell';
+}
+
 function openVegetationPicker() {
   const vegPicker = document.getElementById('veg-picker');
   document.getElementById('furniture-picker').classList.remove('show');
@@ -8657,9 +9587,8 @@ function renderVegGrid() {
     drawFurnTopView(iconCtx, item.kind, (sz-pw)/2, (sz-ph)/2, pw, ph, '#b8d4a8');
     el.appendChild(cv);
     el.addEventListener('click', () => {
-      state.pendingFurniture = item;
+      beginFurniturePlacement(item);
       document.getElementById('veg-picker').style.display = 'none';
-      planCanvas.style.cursor = 'cell';
     });
     grid.appendChild(el);
   });
@@ -8682,6 +9611,7 @@ function setTool(t) {
 
 function updateCursor() {
   if (spaceDown) { planCanvas.style.cursor = 'grab'; return; }
+  if (state.pendingFurniture) { planCanvas.style.cursor = 'cell'; return; }
   const cursors = { select: 'default', marquee: 'crosshair', rect: 'crosshair', grid: 'crosshair',
     line: 'crosshair', circle: 'crosshair', pen: 'crosshair', text: 'text', stamp: 'copy',
     separator: 'crosshair', grass: 'crosshair' };
@@ -8753,7 +9683,7 @@ function renderPlanDropdown() {
 
     const label = document.createElement('span');
     label.style.cssText = 'flex:1;cursor:pointer';
-    label.textContent = p.name + ' — ' + p.subtitle;
+    label.textContent = p.name + ' — ' + (p.subtitle || planSheetLevelLabel(i));
     label.addEventListener('click', () => { switchPlan(i); });
 
     item.appendChild(dot);
@@ -8778,6 +9708,50 @@ function renderPlanDropdown() {
     state.plans[state.currentPlan]?.name || 'Plan 01';
 }
 
+function syncPlanLevelCtxUI() {
+  const wrap = document.getElementById('ctx-plan-levels');
+  if (!wrap) return;
+  if (state.currentPlan === 0) {
+    wrap.style.display = 'none';
+    return;
+  }
+  wrap.style.display = 'block';
+  const bFloors = buildingMaxFloors();
+  const { from, to } = normalizePlanLevels(plan(), state.currentPlan);
+  const fromEl = document.getElementById('ctx-plan-level-from');
+  const toEl = document.getElementById('ctx-plan-level-to');
+  if (fromEl) { fromEl.min = 2; fromEl.max = bFloors; fromEl.value = from; }
+  if (toEl) { toEl.min = 2; toEl.max = bFloors; toEl.value = to; }
+  const hint = document.getElementById('ctx-plan-level-hint');
+  if (hint) {
+    hint.textContent = from === to
+      ? `Objects on this sheet appear at level ${from} in 3D (+${levelElevationM(from).toFixed(1)} m).`
+      : `Objects repeat at levels ${from}–${to} in 3D. Section cut uses level ${planSheetCutLevel(state.currentPlan)}.`;
+  }
+}
+
+function applyPlanLevelRangeLive() {
+  if (state.currentPlan === 0) return;
+  historySnapshot();
+  const p = plan();
+  const bFloors = buildingMaxFloors();
+  let from = parseInt(document.getElementById('ctx-plan-level-from')?.value, 10);
+  let to = parseInt(document.getElementById('ctx-plan-level-to')?.value, 10);
+  if (!Number.isFinite(from)) from = normalizePlanLevels(p, state.currentPlan).from;
+  if (!Number.isFinite(to)) to = from;
+  from = Math.max(2, Math.min(from, bFloors));
+  to = Math.max(from, Math.min(to, bFloors));
+  p.levelFrom = from;
+  p.levelTo = to;
+  updatePlanSubtitleFromLevels(p, state.currentPlan);
+  syncPlanLevelCtxUI();
+  _overlayStructureKey = '';
+  renderPlanDropdown();
+  draw2D();
+  rebuild3D();
+  updatePlanLabels();
+}
+
 function switchPlan(idx) {
   state.currentPlan = idx;
   const p = state.plans[idx];
@@ -8793,7 +9767,16 @@ function switchPlan(idx) {
 
 function addPlan() {
   const n = state.plans.length + 1;
-  state.plans.push({ name: `Plan 0${n}`, subtitle: `Floor ${n}`, objects: [], gridBG: false });
+  const nextLevel = suggestNextPlanLevel();
+  const levelLabel = nextLevel === 1 ? 'Level 2' : `Level ${nextLevel}`;
+  state.plans.push({
+    name: `Plan 0${n}`,
+    subtitle: levelLabel,
+    levelFrom: nextLevel,
+    levelTo: nextLevel,
+    objects: [],
+    gridBG: false,
+  });
   renderPlanDropdown();
   switchPlan(n - 1);
 }
@@ -9154,6 +10137,24 @@ function setStairType(type) {
   }
   draw2D(); rebuild3D();
   showCtxToolbar(obj);
+}
+
+function toggleStairBanister(checked) {
+  const obj = objects().find(o => o.id === state.selected);
+  if (!obj || obj.type !== 'stair') return;
+  historySnapshot();
+  obj.hasBanister = checked;
+  if (checked && !obj.banisterStyle) obj.banisterStyle = 'solid';
+  draw2D(); rebuild3D();
+  syncStairToolbarSummary(obj);
+}
+
+function applyStairBanisterStyle(style) {
+  const obj = objects().find(o => o.id === state.selected);
+  if (!obj || obj.type !== 'stair' || !obj.hasBanister) return;
+  historySnapshot();
+  obj.banisterStyle = style === 'spindle' ? 'spindle' : 'solid';
+  rebuild3D();
 }
 
 function cycleColor(e) {
@@ -10754,12 +11755,8 @@ function renderFurnGrid() {
     el.addEventListener('click', () => {
       activeFurnItem = activeFurnCat + i;
       renderFurnGrid();
-      state.pendingFurniture = item;
+      beginFurniturePlacement(item);
       document.getElementById('furniture-picker').classList.remove('show');
-      // Deactivate all tools — in furniture placement mode
-      document.querySelectorAll('.tool-btn').forEach(b => b.classList.remove('active'));
-      document.getElementById('t-stamp').classList.add('active');
-      planCanvas.style.cursor = 'cell';
     });
     grid.appendChild(el);
   });
@@ -10841,13 +11838,14 @@ function computeFurnitureArray(rectW, rectH, spacing, toPx) {
 }
 
 // Fill a rectangle (drag from screen pos s1 to s2) with an array of the active furniture item.
-function fillFurnitureArray(sx1, sy1, sx2, sy2) {
+function fillFurnitureArray(sx1, sy1, sx2, sy2, planIdx) {
   const item = state.pendingFurniture;
   if (!item) return false;
+  const pi = planIdx != null ? planIdx : state.currentPlan;
   historySnapshot();
   const a = screenToWorld(sx1, sy1);
   const b = screenToWorld(sx2, sy2);
-  const baseY = planOriginY(state.currentPlan);
+  const baseY = planOriginY(pi);
   const x1 = Math.min(a.x, b.x), x2 = Math.max(a.x, b.x);
   const y1 = Math.min(a.y, b.y) - baseY, y2 = Math.max(a.y, b.y) - baseY;
   const rectW = x2 - x1, rectH = y2 - y1;
@@ -10864,7 +11862,7 @@ function fillFurnitureArray(sx1, sy1, sx2, sy2) {
 
   for (let j = 0; j < arr.ny; j++) {
     for (let i = 0; i < arr.nx; i++) {
-      placeFurnitureAt(item, { x: offX + i * arr.stepX, y: offY + j * arr.stepY });
+      placeFurnitureAt(item, { x: offX + i * arr.stepX, y: offY + j * arr.stepY }, pi);
     }
   }
   draw2D();
@@ -10872,7 +11870,8 @@ function fillFurnitureArray(sx1, sy1, sx2, sy2) {
 }
 
 // Single placement at world coords (no screen→world conversion)
-function placeFurnitureAt(item, origin) {
+function placeFurnitureAt(item, origin, planIdx) {
+  const objs = state.plans[planIdx != null ? planIdx : state.currentPlan].objects;
   if (item.pieces) {
     const gw = mToWorld(item.w), gh = mToWorld(item.h);
     const storedPieces = item.pieces.map(p => ({
@@ -10881,7 +11880,7 @@ function placeFurnitureAt(item, origin) {
       pw: mToWorld(p.w),  ph: mToWorld(p.h),
       rot: p.rot || 0,
     }));
-    objects().push({
+    objs.push({
       id: nextId(), type: 'furnitureGroup',
       x: origin.x - gw/2, y: origin.y - gh/2,
       w: gw, h: gh,
@@ -10892,7 +11891,7 @@ function placeFurnitureAt(item, origin) {
     });
   } else {
     const w = mToWorld(item.w), h = mToWorld(item.h);
-    objects().push({
+    objs.push({
       id: nextId(), type: 'furniture',
       x: origin.x - w/2, y: origin.y - h/2,
       w, h, label: item.label, kind: item.kind,
@@ -10902,13 +11901,15 @@ function placeFurnitureAt(item, origin) {
 }
 
 // place furniture on canvas click
-function placeFurniture(sx, sy) {
+function placeFurniture(sx, sy, planIdx) {
   const item = state.pendingFurniture;
   if (!item) return false;
+  const pi = planIdx != null ? planIdx : state.currentPlan;
   // Coords must be plan-relative (same as finishDraw) — subtract plan origin Y
   const raw = screenToWorld(sx, sy);
-  const baseY = planOriginY(state.currentPlan);
+  const baseY = planOriginY(pi);
   const origin = { x: raw.x, y: raw.y - baseY };
+  const objs = state.plans[pi].objects;
 
   if (item.pieces) {
     // Group: store as a single furnitureGroup object with pieces embedded
@@ -10932,12 +11933,13 @@ function placeFurniture(sx, sy) {
       rotation: 0,
       color: '#e8e5dc',
     };
-    objects().push(obj);
+    objs.push(obj);
     draw2D(); rebuild3D();
     return true;
   }
 
   // Single item
+  historySnapshot();
   const obj = {
     id: nextId(), type: 'furniture',
     x: origin.x - mToWorld(item.w) / 2,
@@ -10946,7 +11948,7 @@ function placeFurniture(sx, sy) {
     label: item.label, kind: item.kind,
     color: '#e8e5dc',
   };
-  objects().push(obj);
+  objs.push(obj);
   draw2D();
   return true;
 }
@@ -11062,8 +12064,11 @@ divider.addEventListener('mousedown', e => {
 window.addEventListener('mousemove', e => {
   // Furniture array preview while dragging
   if (state.furnArrayAnchor && state.pendingFurniture) {
-    const r = planCanvas.getBoundingClientRect();
-    state.furnDragCur = { sx: e.clientX - r.left, sy: e.clientY - r.top };
+    const a = state.furnArrayAnchor;
+    const pi = a.planIdx != null ? a.planIdx : state.currentPlan;
+    const pos = getCanvasPos(e);
+    const { sx, sy } = clampScreenToPlanSheet(pos.sx, pos.sy, pi);
+    state.furnDragCur = { sx, sy };
     updateFurnMarqueeEl();
     (draw2D.sync || draw2D)();
     return;
@@ -11197,6 +12202,10 @@ window.addEventListener('mousemove', e => {
         else if (activeHandle.lx === 1) { obj.w = Math.max(min, activeHandle.origW + dx); }
         if (activeHandle.ly === -1) { obj.h = Math.max(min, activeHandle.origH - dy); obj.y = activeHandle.origY + (activeHandle.origH - obj.h); }
         else if (activeHandle.ly === 1) { obj.h = Math.max(min, activeHandle.origH + dy); }
+        if (obj.type === 'stair' && obj.stairType === 'circular') {
+          const side = Math.max(obj.w, obj.h);
+          obj.w = obj.h = side;
+        }
       }
     }
 
@@ -11224,7 +12233,14 @@ window.addEventListener('mousemove', e => {
 
   if (marqueeActive && marqueeStart) {
     marqueeEnd = { sx, sy };
-    updateMarqueeEl();
+    const el = document.getElementById('marquee-rect');
+    const dist = Math.hypot(sx - marqueeStart.sx, sy - marqueeStart.sy);
+    if (dist >= MARQUEE_MIN_DRAG) {
+      if (el) el.style.display = 'block';
+      updateMarqueeEl();
+    } else if (el) {
+      el.style.display = 'none';
+    }
     return;
   }
 
@@ -11312,16 +12328,21 @@ window.addEventListener('mousemove', e => {
 window.addEventListener('mouseup', e => {
   // ── Furniture array drag-release ──
   if (state.furnArrayAnchor && state.pendingFurniture) {
-    const r = planCanvas.getBoundingClientRect();
-    const sx = e.clientX - r.left, sy = e.clientY - r.top;
     const a = state.furnArrayAnchor;
+    const planIdx = a.planIdx != null ? a.planIdx : state.currentPlan;
+    const { sx, sy } = clampScreenToPlanSheet(getCanvasPos(e).sx, getCanvasPos(e).sy, planIdx);
     state.furnArrayAnchor = null;
     state.furnDragCur = null;
     hideFurnMarqueeEl();
+    let placed = false;
     if (Math.hypot(sx - a.sx, sy - a.sy) > 6) {
-      if (fillFurnitureArray(a.sx, a.sy, sx, sy)) rebuild3D();
-      else if (placeFurniture(a.sx, a.sy)) rebuild3D();
-    } else if (placeFurniture(a.sx, a.sy)) {
+      placed = fillFurnitureArray(a.sx, a.sy, sx, sy, planIdx);
+      if (!placed) placed = placeFurniture(a.sx, a.sy, planIdx);
+    } else {
+      placed = placeFurniture(a.sx, a.sy, planIdx);
+    }
+    if (placed) {
+      if (planIdx !== state.currentPlan) switchPlan(planIdx);
       rebuild3D();
     }
     planCanvas.style.cursor = 'cell';
@@ -11403,7 +12424,13 @@ function projectSnapshot() {
     version: 2,
     name: document.getElementById('proj-name-btn').textContent,
     objIdCounter: state.objIdCounter,
-    plans: state.plans.map(p => ({ name: p.name, subtitle: p.subtitle, objects: JSON.parse(JSON.stringify(p.objects)) })),
+    plans: state.plans.map(p => ({
+      name: p.name,
+      subtitle: p.subtitle,
+      levelFrom: p.levelFrom,
+      levelTo: p.levelTo,
+      objects: JSON.parse(JSON.stringify(p.objects)),
+    })),
     modules: JSON.parse(JSON.stringify(state.modules || [])),
     currentModule: state.currentModule,
     savedViews: JSON.parse(JSON.stringify(state.savedViews || [])),
@@ -11488,13 +12515,17 @@ function applyProjectData(data) {
   state.plans = data.plans.map((p, i) => ({
     name: p.name || `Plan 0${i+1}`,
     // Sanitise subtitle — old versions may have stored floorH in subtitle incorrectly
-    subtitle: (p.subtitle && !/^\d+\.?\d*/.test(p.subtitle)) ? p.subtitle : (i === 0 ? 'Ground Floor' : `Floor ${i+1}`),
+    subtitle: (p.subtitle && !/^\d+\.?\d*/.test(p.subtitle)) ? p.subtitle : (i === 0 ? 'Ground Floor' : `Level ${Math.min(i + 1, buildingMaxFloors())}`),
+    levelFrom: p.levelFrom,
+    levelTo: p.levelTo,
     objects: (p.objects || []).map(o => { migrateGridRoofDefaults(o); return o; }),
     gridBG: p.gridBG !== undefined ? p.gridBG : i === 0,
   }));
+  state.plans.forEach((p, i) => updatePlanSubtitleFromLevels(p, i));
   state.objIdCounter = data.objIdCounter || (Math.max(0, ...state.plans.flatMap(p => p.objects.map(o => o.id || 0))) + 1);
   state.currentPlan = 0;
   state.selected = null;
+  selectedConnectors = [];
   state.savedViews = data.savedViews || [];
   state.activeSavedViewIdx = (data.activeSavedViewIdx != null && data.activeSavedViewIdx < state.savedViews.length)
     ? data.activeSavedViewIdx : null;
@@ -11581,16 +12612,15 @@ BACKGROUND / SITE CONTEXT:
   - Pale overcast sky with natural horizon — NOT an empty grey void
 - Main building stays the hero; background trees and buildings are softer, slightly defocused for depth`;
 
-const INTERIOR_RENDER_STYLE = `INTERIOR PHOTOREALISTIC STYLE (atmospheric target — interpret mood, NOT specific furniture):
-- Genre: editorial architectural interior photograph — minimalist industrial loft, calm and airy
-- Structure: exposed cast-in-place concrete ceiling with visible formwork lines, matte neutral grey; square concrete columns; lower walls may include light birch/plywood panel zones
-- Floor: polished terrazzo or honed concrete with fine speckled aggregate, soft semi-gloss reflections catching window light
-- Glazing: tall floor-to-ceiling windows, slim dark metal frames, clear glass; natural city/horizon beyond when visible in the reference viewport
-- Lighting: abundant soft natural daylight from windows, warm golden-hour bias, long gentle shadows on the floor — bright serene mood. Avoid flat overcast exterior look, studio flash, lens flare, or HDR bloom
-- Palette: neutral greys, warm off-whites, light beige, natural light wood; accent colors only where the MATERIAL COLOR KEY specifies them
+const INTERIOR_RENDER_STYLE = `INTERIOR PHOTOREALISTIC STYLE (atmospheric target — interpret mood and lighting, NOT specific furniture or finishes):
+- Genre: editorial architectural interior photograph — calm and airy
+- Materials: read ceiling, walls, floor, structure, and glazing from the reference screenshot and MATERIAL COLOR KEY — refine what is shown, do NOT substitute preset finishes (e.g. do not impose concrete, terrazzo, or wood unless they appear in the reference)
+- Glazing: match frame style and transparency from the reference; city/horizon beyond only when visible in the viewport
+- Lighting: abundant soft natural daylight from windows, warm golden-hour bias, long gentle shadows — bright serene mood. Avoid flat overcast exterior look, studio flash, lens flare, or HDR bloom
+- Palette: follow MATERIAL COLOR KEY and reference colors; accent tones only where specified
 - Composition: generous open negative space, uncluttered, subtle film grain, 24–35mm interior lens feel
 - Perspective: architectural photography — vertical lines straight and parallel (columns, mullions, wall edges, window frames); keystone corrected, no converging verticals or leaning walls; level horizon
-- Textiles: simple floor-length neutral curtains (light grey linen, soft drape) only at openings that show curtain geometry in the reference
+- Textiles: curtains and soft furnishings only where shown in the reference — match assigned color and form
 - Furniture & decor: use ONLY what appears in the reference screenshot — same types, count, layout, and colors. Do NOT import furniture or styling from any external moodboard`;
 
 const INTERIOR_FIDELITY_RULES = `INTERIOR FIDELITY RULES:
@@ -11603,7 +12633,7 @@ const INTERIOR_FIDELITY_RULES = `INTERIOR FIDELITY RULES:
 
 const DEFAULT_PROMPTS = {
   photorealistic: `Match the MATERIAL COLOR KEY exactly. Preserve all tree marker positions, furniture sets, and grass patch footprints from the reference. Translate tree markers into realistic thin-leaf deciduous trees. Fill empty background with trees and distant buildings. Timber/brown tones are natural wood. Light blue/cyan tones are soft overcast glazing.`,
-  interior: `Photorealistic interior photograph in the INTERIOR STYLE block. Architectural perspective: straight vertical lines, keystone corrected like a shift-lens architectural photo. All furniture, seating layout, and room contents must come from the reference screenshot only — refine materials and lighting, do not redesign the room. Warm window light, exposed concrete ceiling, polished floor, clear glazing.`,
+  interior: `Photorealistic interior photograph in the INTERIOR STYLE block. Architectural perspective: straight vertical lines, keystone corrected like a shift-lens architectural photo. All furniture, layout, and surface materials must come from the reference screenshot and MATERIAL COLOR KEY — refine photorealistically, do not redesign the room or swap finishes.`,
   model: `Physical architectural scale model photograph, 1:200 scale. White cardboard base and ground plane only — preserve ALL colors from the MATERIAL COLOR KEY on the building: timber/brown structure as stained wood or tan card (NOT white), glazing as clear acetate/perspex, colored panels as matching card stock. Preserve every naked tree exactly as in the reference: gray/tan (${TREE_NAKED_RENDER_HEX}) angular branch models — NOT generic wire armatures. Include ALL furniture sets (round tables with stools) inside the building and on exterior plazas — same count and layout as the reference. Soft studio lighting from above-left, grey seamless background, macro lens, ultra-sharp focus, no people.`
 };
 
@@ -13365,7 +14395,7 @@ const _orig_updatePlanLabels = typeof updatePlanLabels === 'function' ? updatePl
 let _overlayStructureKey = '';
 
 function _getStructureKey() {
-  const planKey = state.plans.map((p,i) => i + ':' + p.objects.map(o =>
+  const planKey = state.plans.map((p,i) => i + ':' + (p.levelFrom ?? '') + '-' + (p.levelTo ?? '') + ':' + p.objects.map(o =>
     o.id + (o.cols != null ? `g${o.cols}x${o.rows||1}` : '') +
     (o.type === 'fgrid' && o.edgePoly?.length ? `e${o.edgePoly.length}` : '')
   ).join(',')).join(',');
@@ -13400,14 +14430,16 @@ function updatePlanLabelsFixed() {
       row.style.cssText = `position:absolute;display:flex;justify-content:space-between;align-items:baseline;font-family:${SANS};font-size:${FONT}px;line-height:1;white-space:nowrap;pointer-events:none;`;
       const nm = document.createElement('span');
       nm.dataset.planName = idx;
-      nm.textContent = p.name + (p.subtitle ? ': ' + p.subtitle : '');
+      nm.textContent = p.name + ': ' + planSheetLevelLabel(idx);
       row.appendChild(nm);
       if (idx > 0) {
-        const r0 = state.plans[0].objects.find(o => ['mass','wall','grid'].includes(o.type));
-        const fh = r0 ? (r0.floorH||3.2) : 3.2;
+        const { from, to } = normalizePlanLevels(p, idx);
+        const fh = buildingFloorH();
         const el = document.createElement('span');
         el.dataset.planElev = idx;
-        el.textContent = '+' + (idx*fh).toFixed(1) + 'm';
+        el.textContent = from === to
+          ? `L${from} (+${levelElevationM(from, fh).toFixed(1)}m)`
+          : `L${from}–${to}`;
         el.style.cssText = `flex-shrink:0;margin-left:4px;font-family:${MONO};font-size:${FONT}px;`;
         row.appendChild(el);
       }
@@ -13456,7 +14488,7 @@ function updatePlanLabelsFixed() {
             : 'Drag to connect facade on this floor only';
           btn.addEventListener('mousedown', ev => {
             ev.preventDefault(); ev.stopPropagation();
-            selectedConnector = null;
+            clearConnectorSelection();
             const r2 = planCanvas.getBoundingClientRect();
             startConnectorDrag(idx, ev.clientX - r2.left, ev.clientY - r2.top, planIdx);
           });
@@ -13513,9 +14545,21 @@ function updatePlanLabelsFixed() {
     row.style.width    = pw + 'px';
     row.style.fontSize = sheetPx + 'px';
     const nm = row.querySelector(`[data-plan-name="${idx}"]`);
-    if (nm) { nm.style.color = isActive(idx) ? 'rgba(0,0,0,0.55)' : 'rgba(0,0,0,0.22)'; nm.style.fontSize = sheetPx + 'px'; }
+    if (nm) {
+      nm.textContent = p.name + ': ' + planSheetLevelLabel(idx);
+      nm.style.color = isActive(idx) ? 'rgba(0,0,0,0.55)' : 'rgba(0,0,0,0.22)';
+      nm.style.fontSize = sheetPx + 'px';
+    }
     const el = row.querySelector(`[data-plan-elev="${idx}"]`);
-    if (el) { el.style.color = isActive(idx) ? 'rgba(74,127,200,0.8)' : 'rgba(74,127,200,0.28)'; el.style.fontSize = sheetPx + 'px'; }
+    if (el) {
+      const { from, to } = normalizePlanLevels(p, idx);
+      const fh = buildingFloorH();
+      el.textContent = from === to
+        ? `L${from} (+${levelElevationM(from, fh).toFixed(1)}m)`
+        : `L${from}–${to}`;
+      el.style.color = isActive(idx) ? 'rgba(74,127,200,0.8)' : 'rgba(74,127,200,0.28)';
+      el.style.fontSize = sheetPx + 'px';
+    }
   });
 
   // Module labels (25cm) + view labels (25cm) — per plan row
@@ -13708,7 +14752,7 @@ updateHandlesDOM = function(sx,sy,sw,sh){
   const cont=document.getElementById('handles-overlay');
   cont.innerHTML='';
   if (edgeEditState) return; // suppress all handles during edge edit
-  const obj=objects().find(o=>o.id===state.selected);
+  const obj=findSelectedObj();
   if(!obj) return;
   if (usesFurnitureRotateHandles(obj)) return;
   if(obj.type==='line'||obj.type==='curve'){
@@ -13938,6 +14982,7 @@ showCtxMenu=function(sx,sy,cx,cy){
     delPlanRow.style.opacity = only ? '0.4' : '1';
     delPlanRow.style.pointerEvents = only ? 'none' : 'auto';
   }
+  syncPlanLevelCtxUI();
   document.getElementById('plan-sheet-menu') && (document.getElementById('plan-sheet-menu').style.display = 'none');
 
   const modHit=typeof hitModSheet==='function'?hitModSheet(sx,sy):null;
@@ -14630,62 +15675,46 @@ window.addEventListener('keydown', _edgeEditKeydown);
 // Hook draw2D to overlay edge edit
 const _preedgeDraw2D = draw2D;
 // (edge edit overlay is appended at end of the _origDraw2DForHandles wrapper below)
-let selectedConnector = null; // {modIdx, connIdx} or null
 
 function hitTestConnector(sx, sy, opts) {
-  const HIT = 10; // px — facade endpoint only (lines are not selectable by default)
-  const allowLine = opts && opts.allowLine;
-  const LINE_HIT = 5;
+  const END_HIT = 10;
+  const allowLine = !opts || opts.allowLine !== false;
+  const LINE_HIT = 6;
+  let best = null;
+  let bestD = END_HIT;
 
   function distToSeg(px, py, ax, ay, bx, by) {
-    const dx = bx-ax, dy = by-ay;
-    const lenSq = dx*dx + dy*dy;
-    if (lenSq === 0) return Math.hypot(px-ax, py-ay);
-    const t = Math.max(0, Math.min(1, ((px-ax)*dx + (py-ay)*dy) / lenSq));
-    return Math.hypot(px - (ax + t*dx), py - (ay + t*dy));
+    const dx = bx - ax, dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq === 0) return Math.hypot(px - ax, py - ay);
+    const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
   }
 
   for (let mi = 0; mi < state.modules.length; mi++) {
     const mod = state.modules[mi];
-    if (!mod.connectors || !mod.connectors.length) continue;
+    if (!mod.connectors?.length) continue;
 
     mod.connectors.forEach((conn, ci) => {
-      const pi = connPlanIdx(conn);
-      const obj = findPlanObject(conn.planObjId);
-      if (!obj) return;
-      const p = facadeConnectorScreenPos(obj, conn.faceDir, pi);
-      const ax = p.sx, ay = p.sy;
-
-      let mhx = null, mhy = null;
-      if (allowLine) {
-        const r = typeof modSheetRects === 'function' ? modSheetRects(mi, pi) : null;
-        if (r) {
-          const gapW = r.sheet.x - PLAN_W;
-          const anchorX = r.sheet.x - gapW / 3;
-          const anchorWorld = worldToScreen(anchorX, r.sheet.y + r.sheet.h / 2);
-          mhx = anchorWorld.x;
-          mhy = anchorWorld.y;
-        }
+      const line = connectorScreenLine(mi, conn);
+      if (!line) return;
+      const { mhx, mhy, ax, ay } = line;
+      const dEnd = Math.hypot(sx - ax, sy - ay);
+      if (dEnd <= END_HIT && dEnd < bestD) {
+        bestD = dEnd;
+        best = { modIdx: mi, connIdx: ci };
+        return;
       }
-
-      const nearEndpoint = Math.hypot(sx-ax, sy-ay) <= HIT;
-      const nearLine = allowLine && mhx !== null && distToSeg(sx, sy, ax, ay, mhx, mhy) <= LINE_HIT;
-
-      if (nearEndpoint || nearLine) {
-        selectedConnector = { modIdx: mi, connIdx: ci };
+      if (allowLine) {
+        const dLine = distToSeg(sx, sy, mhx, mhy, ax, ay);
+        if (dLine <= LINE_HIT && dLine < bestD) {
+          bestD = dLine;
+          best = { modIdx: mi, connIdx: ci };
+        }
       }
     });
   }
-}
-
-function deleteSelectedConnector() {
-  if (!selectedConnector) return;
-  const mod = state.modules[selectedConnector.modIdx];
-  if (!mod) return;
-  historySnapshot();
-  mod.connectors.splice(selectedConnector.connIdx, 1);
-  selectedConnector = null;
-  draw2D(); rebuild3D();
+  return best;
 }
 
 // Wire connector selection into plan canvas mousedown (select tool)
@@ -14696,31 +15725,33 @@ function deleteSelectedConnector() {
     if (e.button !== 0 || state.tool !== 'select' || spaceDown) return;
     const r2 = pc.getBoundingClientRect();
     const sx = e.clientX - r2.left, sy = e.clientY - r2.top;
-    // Only try connector hit if NOT hitting a module sheet
     const modHit = hitModSheet2 && hitModSheet2(sx, sy);
     if (!modHit) {
-      const prevSel = selectedConnector;
-      selectedConnector = null;
-      hitTestConnector(sx, sy, { allowLine: e.altKey });
-      if (selectedConnector) {
-        // Hit a connector — stop propagation so plan mousedown doesn't also fire
+      const prev = selectedConnectors.slice();
+      const hit = hitTestConnector(sx, sy, { allowLine: true });
+      if (hit) {
+        if (e.shiftKey) {
+          const key = `${hit.modIdx}:${hit.connIdx}`;
+          if (selectedConnectors.some(c => `${c.modIdx}:${c.connIdx}` === key)) {
+            selectedConnectors = selectedConnectors.filter(c => `${c.modIdx}:${c.connIdx}` !== key);
+          } else {
+            selectedConnectors = [...selectedConnectors, hit];
+          }
+        } else {
+          selectedConnectors = [hit];
+        }
+        multiSelected = [];
+        document.getElementById('multi-popup')?.classList.remove('show');
+        state.selected = null;
+        if (selectedConnectors.length) showMultiPopup(0, selectedConnectors.length);
         e.stopPropagation();
         draw2D();
-      } else if (prevSel) {
-        // Just deselected — let propagation continue (plan will start marquee)
+      } else if (prev.length) {
+        clearConnectorSelection();
         draw2D();
       }
     }
   }, true);
-
-  // Backspace/Delete for connector
-  window.addEventListener('keydown', e => {
-    if (['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)) return;
-    if ((e.code === 'Delete' || e.code === 'Backspace') && selectedConnector) {
-      e.preventDefault();
-      deleteSelectedConnector();
-    }
-  });
 })();
 // State
 let connectorDrag = null; // {modIdx, startSx, startSy, curSx, curSy}
@@ -14751,13 +15782,13 @@ function connFaceColor(planObjId, faceDir, planIdx = 0) {
 }
 
 function connectorsActive() {
-  return !!connectorDrag || !!selectedConnector;
+  return !!connectorDrag || selectedConnectors.length > 0;
 }
 
 function updateConnectorVisuals(cov) {
   if (!cov) return;
   const active = connectorsActive();
-  const focusModIdx = connectorDrag?.modIdx ?? selectedConnector?.modIdx ?? null;
+  const focusModIdx = connectorDrag?.modIdx ?? (selectedConnectors.length === 1 ? selectedConnectors[0].modIdx : null);
   const faceConnected = (objId, dir, planIdx) =>
     (state.modules || []).some(m => (m.connectors || []).some(c =>
       c.planObjId === objId && c.faceDir === dir && connPlanIdx(c) === planIdx));
@@ -14774,8 +15805,8 @@ function updateConnectorVisuals(cov) {
   }
 
   let selFaceKey = null;
-  if (selectedConnector) {
-    const sc = state.modules[selectedConnector.modIdx]?.connectors?.[selectedConnector.connIdx];
+  if (selectedConnectors.length === 1) {
+    const sc = state.modules[selectedConnectors[0].modIdx]?.connectors?.[selectedConnectors[0].connIdx];
     if (sc) selFaceKey = connFaceKey(sc.planObjId, sc.faceDir, connPlanIdx(sc));
   }
 
@@ -14803,8 +15834,8 @@ function updateConnectorVisuals(cov) {
       btn.style.opacity = connected ? '0.35' : '0.28';
       btn.style.transform = 'scale(1)';
       btn.style.boxShadow = 'none';
-    } else if (selectedConnector && selectedConnector.modIdx === idx) {
-      const conn = mod.connectors?.[selectedConnector.connIdx];
+    } else if (selectedConnectors.length === 1 && selectedConnectors[0].modIdx === idx) {
+      const conn = mod.connectors?.[selectedConnectors[0].connIdx];
       if (conn && connPlanIdx(conn) === planIdx) {
         const col = moduleColor(idx);
         btn.style.background = col;
@@ -14966,21 +15997,20 @@ function findPlanObject(id) {
 
 function sectionCutVisibleOnPlan(obj, planIdx) {
   if (planIdx === 0) return false;
+  const floorH = buildingFloorH();
+  const cutLevel = planSheetCutLevel(planIdx);
+  const floorIdx = cutLevel - 1;
   if (obj.type === 'void') {
-    const rep0 = state.plans[0].objects.find(o => ['mass', 'wall', 'grid', 'stair', 'fgrid'].includes(o.type));
-    const floorH = rep0 ? (rep0.floorH || 3.2) : 3.2;
-    return voidVisibleOnUpperPlan(obj, planIdx, state.plans[0].objects, floorH);
+    return voidVisibleAtLevel(obj, cutLevel, state.plans[0].objects, floorH);
   }
-  const rep0 = state.plans[0].objects.find(o => ['mass', 'wall', 'grid'].includes(o.type));
-  const floorH = rep0 ? (rep0.floorH || 3.2) : 3.2;
-  const cutM = planIdx * floorH + 1.0;
+  const cutM = levelElevationM(cutLevel, floorH) + 1.0;
   const fl = obj.floors || 1;
-  const fh = obj.floorH || 3.2;
+  const fh = obj.floorH || floorH;
   if (['mass', 'wall', 'grid', 'stair'].includes(obj.type)) {
     return cutM > 0 && cutM < fl * fh;
   }
-  if (obj.type === 'slab') return planIdx < fl;
-  return planIdx < fl;
+  if (obj.type === 'slab') return floorIdx < fl;
+  return floorIdx < fl;
 }
 
 function facadeObjectsForPlan(planIdx) {
@@ -15004,8 +16034,7 @@ function facadeTileOverridden(planObjId, faceDir, row, bayIndex = null) {
   for (const m of state.modules || []) {
     if (!m.connectors) continue;
     for (const c of m.connectors) {
-      const pi = connPlanIdx(c);
-      if (pi === 0 || pi !== row || c.planObjId !== planObjId) continue;
+      if (!moduleConnectorCoversRow(c, row) || c.planObjId !== planObjId) continue;
       if (c.faceDir === faceDir) return true;
       if (bayIndex != null) {
         if (c.faceDir === `bay_${faceDir}_${bayIndex}`) return true;
@@ -15038,7 +16067,7 @@ function facadeBayDedicatedModule(planObjId, faceSide, bayIndex, floorRow = 0) {
   for (const m of state.modules) {
     if (!m.connectors) continue;
     for (const c of m.connectors) {
-      if (c.planObjId === planObjId && dirs.includes(c.faceDir) && connPlanIdx(c) === floorRow) return m;
+      if (c.planObjId === planObjId && dirs.includes(c.faceDir) && moduleConnectorCoversRow(c, floorRow)) return m;
     }
   }
   return null;
@@ -15644,7 +16673,7 @@ function drawConnDragAndFacadePoints() {
 
 function drawFacadeConnectorAnchors() {
   const active = connectorsActive();
-  const focusModIdx = connectorDrag?.modIdx ?? selectedConnector?.modIdx ?? null;
+  const focusModIdx = connectorDrag?.modIdx ?? (selectedConnectors.length === 1 ? selectedConnectors[0].modIdx : null);
   state.modules.forEach((mod, modIdx) => {
     if (!mod.connectors?.length) return;
 
@@ -15654,21 +16683,17 @@ function drawFacadeConnectorAnchors() {
       if (!r) return;
       const obj = findPlanObject(conn.planObjId);
       if (!obj) return;
-      const gapW = r.sheet.x - PLAN_W;
-      const anchorX = r.sheet.x - gapW / 3;
-      const anchorWorld = worldToScreen(anchorX, r.sheet.y + r.sheet.h / 2);
-      const mhx = anchorWorld.x;
-      const mhy = anchorWorld.y;
-      const p = facadeConnectorScreenPos(obj, conn.faceDir, pi);
-      const ax = p.sx, ay = p.sy;
+      const line = connectorScreenLine(modIdx, conn);
+      if (!line) return;
+      const { mhx, mhy, ax, ay } = line;
       const col = moduleColor(modIdx);
-      const isSel = selectedConnector?.modIdx === modIdx && selectedConnector?.connIdx === connIdx;
+      const isSel = isConnectorSelected(modIdx, connIdx);
       const onFocusSheet = focusModIdx == null || modIdx === focusModIdx;
 
       ctx2.save();
       if (!active || !onFocusSheet) {
-        ctx2.strokeStyle = 'rgba(140,140,140,0.14)';
-        ctx2.lineWidth = 0.65;
+        ctx2.strokeStyle = isSel ? col : 'rgba(140,140,140,0.14)';
+        ctx2.lineWidth = isSel ? 1.75 : 0.65;
       } else if (isSel) {
         ctx2.strokeStyle = col;
         ctx2.lineWidth = 1.75;
@@ -16952,7 +17977,7 @@ setTool=function(t){
 // ── Room separator polyline tool (plan canvas) ──
 const _planCanvasForSep = document.getElementById('plan-canvas');
 _planCanvasForSep && _planCanvasForSep.addEventListener('mousedown', function(e) {
-  if (e.button !== 0 || state.tool !== 'separator' || spaceDown) return;
+  if (e.button !== 0 || state.tool !== 'separator' || spaceDown || state.pendingFurniture) return;
   const r = _planCanvasForSep.getBoundingClientRect();
   const sx = e.clientX - r.left, sy = e.clientY - r.top;
   if (typeof hitModSheet2 === 'function' && hitModSheet2(sx, sy)) return;
@@ -17001,7 +18026,7 @@ window.addEventListener('mousemove', function(e) {
 // ── Grass patch polyline tool (plan canvas, ground plan only) ──
 const _planCanvasForGrass = document.getElementById('plan-canvas');
 _planCanvasForGrass && _planCanvasForGrass.addEventListener('mousedown', function(e) {
-  if (e.button !== 0 || state.tool !== 'grass' || spaceDown) return;
+  if (e.button !== 0 || state.tool !== 'grass' || spaceDown || state.pendingFurniture) return;
   if (state.currentPlan !== 0) return;
   const r = _planCanvasForGrass.getBoundingClientRect();
   const sx = e.clientX - r.left, sy = e.clientY - r.top;
