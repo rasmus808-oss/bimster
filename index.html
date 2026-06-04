@@ -1340,6 +1340,14 @@
         <option value="spindle">Spindles</option>
       </select>
     </div>
+    <div class="ctx-field" id="sep-curtain-opacity-wrap" style="display:none">
+      <span class="ctx-lbl">Opacity</span>
+      <div style="display:flex;align-items:center;gap:3px">
+        <input class="ctx-num" id="sep-curtain-opacity" type="number" step="5" min="5" max="100"
+          oninput="applySeparatorCurtainOpacity(this)" style="width:48px">
+        <span class="ctx-unit">%</span>
+      </div>
+    </div>
     <span id="sep-height-lbl" style="font-size:10px;color:var(--text3);padding:0 4px">Story height</span>
   </div>
 
@@ -1988,11 +1996,17 @@ function snapToGrid(v) { return snapPlan(v); }
 
 function planArrowStepPx() {
   const step = planSnapStepPx();
-  return step > 0 ? step : 0;
+  return step > 0 ? step : PX_PER_M * 0.5;
 }
 
 function modArrowStepM() {
-  return state.modSnapM || 0;
+  const inc = state.modSnapM || 0;
+  return inc > 0 ? inc : 0.05;
+}
+
+function arrowNudgeMult(e) {
+  if (!e) return 1;
+  return (e.shiftKey || state.shiftDown || e.getModifierState?.('Shift')) ? 4 : 1;
 }
 
 function nudgePlanObject(o, dx, dy) {
@@ -2017,9 +2031,9 @@ function nudgePlanObject(o, dx, dy) {
   }
 }
 
-function tryNudgePlanSelection(ix, iy) {
+function tryNudgePlanSelection(ix, iy, mult = 1) {
   if (edgeEditState || state.drawing || state.pendingFurniture || state.dragging || state.multiDragging) return false;
-  const step = planArrowStepPx();
+  const step = planArrowStepPx() * mult;
   if (step <= 0) return false;
   const dx = ix * step, dy = iy * step;
   const ids = multiSelected.length ? multiSelected : (state.selected ? [state.selected] : []);
@@ -2058,7 +2072,7 @@ function snapModShapeAfterNudge(sh, mod, view) {
   }
 }
 
-function tryNudgeModSelection(ix, iy) {
+function tryNudgeModSelection(ix, iy, mult = 1) {
   if (modShapeDrag || modMultiDrag || modHandleDrag || modDraw2?.active || modMarqueeActive) return false;
   if (state.currentModule == null) return false;
   const ids = modMultiSelected.length ? [...modMultiSelected]
@@ -2066,7 +2080,7 @@ function tryNudgeModSelection(ix, iy) {
   if (!ids.length) return false;
   const mod = state.modules[state.currentModule];
   if (!mod) return false;
-  const step = modArrowStepM();
+  const step = modArrowStepM() * mult;
   if (step <= 0) return false;
   const dx = ix * step, dy = iy * step;
   historySnapshot();
@@ -2084,11 +2098,13 @@ function tryNudgeModSelection(ix, iy) {
   return moved;
 }
 
-function tryNudgeSelectionArrow(code) {
+function tryNudgeSelectionArrow(code, e) {
   const arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[code];
   if (!arrow) return false;
-  if (tryNudgeModSelection(arrow[0], arrow[1])) return true;
-  return tryNudgePlanSelection(arrow[0], arrow[1]);
+  const mult = arrowNudgeMult(e);
+  // Plan selection wins over module — avoids stale modSelectedShape eating arrow keys
+  if (tryNudgePlanSelection(arrow[0], arrow[1], mult)) return true;
+  return tryNudgeModSelection(arrow[0], arrow[1], mult);
 }
 
 // ═══════════════════════════════════════════════════════
@@ -2238,9 +2254,13 @@ function draw2D() {
       ctx2.restore();
     }
 
-    // Objects on this plan — landscape underlay first, then everything else on top
+    // Objects on this plan — landscape underlay, then other types; separators last (always readable on grid fill)
     p.objects.filter(o => o.type === 'landscape').forEach(obj => drawObject2D(obj, idx));
-    p.objects.filter(o => o.type !== 'landscape').forEach(obj => drawObject2D(obj, idx));
+    p.objects.filter(o => o.type !== 'landscape' && o.type !== 'separator').forEach(obj => drawObject2D(obj, idx));
+    p.objects.filter(o => o.type === 'separator').forEach(obj => {
+      if (sepDraw && obj.id === sepDraw.objId) return;
+      drawObject2D(obj, idx);
+    });
 
     // (canvas boundary handles removed — canvas size is fixed)
   });
@@ -2301,8 +2321,8 @@ function drawGrid2D() {
 function drawObject2D(obj, planIdx) {
   // Only show selection state for objects on current plan
   const onCurrentPlan = (planIdx === state.currentPlan);
-  const sel = onCurrentPlan && state.selected === obj.id;
-  const multiSel = onCurrentPlan && multiSelected.includes(obj.id);
+  const sel = onCurrentPlan && planObjectSelected(obj.id, planIdx);
+  const multiSel = onCurrentPlan && multiSelected.includes(obj.id) && !sel;
   // y-offset for this plan's sheet
   const yOff = planOriginY(planIdx || 0);
 
@@ -2350,7 +2370,7 @@ function wts(wx, wy, yOff) {
 // Draws obj as a 2D architectural section cut on an upper plan sheet.
 function drawSectionCut(obj, planIdx) {
   const yOff = planOriginY(planIdx);
-  const sel = (planIdx === state.currentPlan) && state.selected === obj.id;
+  const sel = planObjectSelected(obj.id, planIdx);
   ctx2.save();
 
   if (obj.type === 'circle') {
@@ -3161,6 +3181,12 @@ function separatorKindMeta(kind) {
   return SEPARATOR_KINDS.find(k => k.kind === kind) || SEPARATOR_KINDS[1];
 }
 
+function curtainOpacityOf(obj) {
+  const v = obj?.curtainOpacity;
+  if (v != null && !isNaN(v)) return Math.max(0.05, Math.min(1, v));
+  return 0.70;
+}
+
 function distPointToSeg(px, py, ax, ay, bx, by) {
   const dx = bx - ax, dy = by - ay;
   const len2 = dx * dx + dy * dy;
@@ -3181,15 +3207,37 @@ function separatorScreenBounds(obj, yOff) {
   return { x: minX - pad, y: minY - pad, w: maxX - minX + pad * 2, h: maxY - minY + pad * 2 };
 }
 
+/** Screen px tolerance for clicking room-separator lines (wider than drawn stroke). */
+function separatorPickThresholdPx(kind) {
+  switch (kind) {
+    case 'curtain': return 16;
+    case 'banister': return 14;
+    case 'heavyWall': return 14;
+    default: return 12;
+  }
+}
+
 function hitSeparatorPolyline(obj, sx, sy, yOff, threshold) {
   if (!obj.pts || obj.pts.length < 2) return false;
-  const th = threshold || 10;
+  const th = threshold != null ? threshold : separatorPickThresholdPx(obj.kind);
   for (let i = 0; i < obj.pts.length - 1; i++) {
     const a = wts(obj.pts[i].x, obj.pts[i].y, yOff);
     const b = wts(obj.pts[i + 1].x, obj.pts[i + 1].y, yOff);
     if (distPointToSeg(sx, sy, a.x, a.y, b.x, b.y) <= th) return true;
   }
   return false;
+}
+
+function hitTestSeparators(sx, sy, planIdx = state.currentPlan) {
+  const yOff = planOriginY(planIdx);
+  const hits = [];
+  const list = state.plans[planIdx]?.objects || [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const obj = list[i];
+    if (obj.type !== 'separator' || !obj.pts || obj.pts.length < 2) continue;
+    if (hitSeparatorPolyline(obj, sx, sy, yOff)) hits.push(obj);
+  }
+  return hits;
 }
 
 function drawSeparatorIcon(ctx, kind, sz) {
@@ -3221,35 +3269,51 @@ function drawSeparatorIcon(ctx, kind, sz) {
   ctx.restore();
 }
 
+function separatorPlanStroke(obj, sel, multiSel) {
+  if (sel || multiSel) return '#2a6dd4';
+  return 'rgba(0,0,0,0.85)';
+}
+
+/** Room-separator plan line weight — fixed screen px so signature matches at every zoom. */
+function separatorPlanLineStyle(kind) {
+  switch (kind) {
+    case 'curtain': return { lw: 1.25, dash: [6, 4] };
+    case 'banister': return { lw: 1.5, dash: [] };
+    case 'heavyWall': return { lw: 3, dash: [] };
+    default: return { lw: 2, dash: [] };
+  }
+}
+
+function applySeparatorPlanStroke(ctx, obj, sel, multiSel) {
+  const style = separatorPlanLineStyle(obj.kind);
+  ctx.strokeStyle = separatorPlanStroke(obj, sel, multiSel);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'miter';
+  ctx.lineWidth = style.lw;
+  ctx.setLineDash(style.dash);
+}
+
+/** Plan polyline — optional extra screen point for in-progress rubber band. */
+function drawSeparatorPlanPath(ctx, obj, yOff, extraScreenPt, sel, multiSel) {
+  if (!obj?.pts?.length) return;
+  const screenPts = obj.pts.map(p => wts(p.x, p.y, yOff));
+  if (extraScreenPt) screenPts.push(extraScreenPt);
+  if (screenPts.length < 2) return;
+  ctx.save();
+  applySeparatorPlanStroke(ctx, obj, sel, multiSel);
+  ctx.beginPath();
+  ctx.moveTo(screenPts[0].x, screenPts[0].y);
+  for (let i = 1; i < screenPts.length; i++) ctx.lineTo(screenPts[i].x, screenPts[i].y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
 function drawSeparator2D(obj, sel, multiSel=false, yOff=0) {
   if (!obj.pts?.length) return;
-  const meta = separatorKindMeta(obj.kind);
-  const thickPx = Math.max(2, (meta.thickM || 0.1) * PX_PER_M * state.zoom);
-  const strokeCol = sel || multiSel ? '#2a6dd4' : (obj.color || meta.color || '#c8c0b0');
-  ctx2.save();
-  ctx2.strokeStyle = strokeCol;
-  ctx2.lineCap = 'square';
-  ctx2.lineJoin = 'miter';
-  if (obj.kind === 'curtain') {
-    ctx2.lineWidth = Math.max(1, thickPx * 0.8);
-    ctx2.setLineDash([5, 4]);
-  } else if (obj.kind === 'banister') {
-    ctx2.lineWidth = Math.max(1.5, thickPx);
-    ctx2.setLineDash([]);
-  } else {
-    ctx2.lineWidth = thickPx;
-    ctx2.setLineDash([]);
-  }
-  ctx2.beginPath();
-  const p0 = wts(obj.pts[0].x, obj.pts[0].y, yOff);
-  ctx2.moveTo(p0.x, p0.y);
-  for (let i = 1; i < obj.pts.length; i++) {
-    const p = wts(obj.pts[i].x, obj.pts[i].y, yOff);
-    ctx2.lineTo(p.x, p.y);
-  }
-  ctx2.stroke();
-  ctx2.setLineDash([]);
+  drawSeparatorPlanPath(ctx2, obj, yOff, null, sel, multiSel);
   if (sel) {
+    ctx2.save();
     obj.pts.forEach(pt => {
       const s = wts(pt.x, pt.y, yOff);
       ctx2.fillStyle = '#fff';
@@ -3257,8 +3321,8 @@ function drawSeparator2D(obj, sel, multiSel=false, yOff=0) {
       ctx2.fillStyle = '#2a6dd4';
       ctx2.beginPath(); ctx2.arc(s.x, s.y, 5, 0, Math.PI * 2); ctx2.fill();
     });
+    ctx2.restore();
   }
-  ctx2.restore();
 }
 
 function separatorBounds(obj) {
@@ -3740,7 +3804,7 @@ function hitSeparatorPoint(obj, sx, sy, yOff, threshold) {
   return -1;
 }
 
-function buildCurtainSegment3D(p1, p2, deckY, wallH, colorHex, SC, CX, CZ) {
+function buildCurtainSegment3D(p1, p2, deckY, wallH, colorHex, SC, CX, CZ, opacity = 0.7) {
   const dx = p2.x - p1.x, dy = p2.y - p1.y;
   const lenM = pxToM(Math.hypot(dx, dy));
   if (lenM < 0.05 || wallH < 0.1) return;
@@ -3762,13 +3826,14 @@ function buildCurtainSegment3D(p1, p2, deckY, wallH, colorHex, SC, CX, CZ) {
   pos.needsUpdate = true;
   geo.computeVertexNormals();
 
+  const op = Math.max(0.05, Math.min(1, opacity));
   const mat = new THREE.MeshStandardMaterial({
     color: new THREE.Color(colorHex || '#f0ece4'),
     roughness: 0.95,
-    transparent: true,
-    opacity: 0.38,
+    transparent: op < 0.995,
+    opacity: op,
     side: THREE.DoubleSide,
-    depthWrite: false,
+    depthWrite: op >= 0.85,
   });
 
   const mesh = new THREE.Mesh(geo, mat);
@@ -3803,7 +3868,7 @@ function buildSeparator3D(obj, planIdx, elevOffset, floorH, objs, SC, CX, CZ, le
     if (kind === 'banister') {
       buildBanisterSegment3D(p1, p2, deckY, wallH, obj.banisterStyle || 'solid', SC, CX, CZ, col);
     } else if (kind === 'curtain') {
-      buildCurtainSegment3D(p1, p2, deckY, wallH, col, SC, CX, CZ);
+      buildCurtainSegment3D(p1, p2, deckY, wallH, col, SC, CX, CZ, curtainOpacityOf(obj));
     } else {
       const mat = getMat(col, kind === 'heavyWall' ? 0.9 : 0.85);
       const m = new THREE.Mesh(new THREE.BoxGeometry(lenM, wallH, thickM), mat);
@@ -3875,19 +3940,32 @@ function renderSeparatorGrid() {
 }
 
 function applySeparatorKind(kind) {
-  const obj = objects().find(o => o.id === state.selected);
+  const obj = findSelectedObj();
   if (!obj || obj.type !== 'separator') return;
   historySnapshot();
   obj.kind = kind;
+  if (kind === 'curtain' && obj.curtainOpacity == null) obj.curtainOpacity = 0.70;
   syncSeparatorToolbar(obj);
   draw2D(); rebuild3D();
 }
 
 function applySeparatorBanisterStyle(style) {
-  const obj = objects().find(o => o.id === state.selected);
+  const obj = findSelectedObj();
   if (!obj || obj.type !== 'separator') return;
   historySnapshot();
   obj.banisterStyle = style;
+  draw2D(); rebuild3D();
+}
+
+function applySeparatorCurtainOpacity(inputEl) {
+  const obj = findSelectedObj();
+  if (!obj || obj.type !== 'separator' || obj.kind !== 'curtain') return;
+  const pct = parseFloat(inputEl.value);
+  if (isNaN(pct)) return;
+  const next = Math.max(5, Math.min(100, pct)) / 100;
+  if (obj.curtainOpacity != null && Math.abs(obj.curtainOpacity - next) < 0.001) return;
+  historySnapshot();
+  obj.curtainOpacity = next;
   draw2D(); rebuild3D();
 }
 
@@ -3899,6 +3977,12 @@ function syncSeparatorToolbar(obj) {
   if (bsw) bsw.style.display = obj.kind === 'banister' ? '' : 'none';
   const bsEl = gel('sep-banister-style');
   if (bsEl && obj.kind === 'banister') bsEl.value = obj.banisterStyle || 'solid';
+  const cow = gel('sep-curtain-opacity-wrap');
+  if (cow) cow.style.display = obj.kind === 'curtain' ? '' : 'none';
+  const coEl = gel('sep-curtain-opacity');
+  if (coEl && obj.kind === 'curtain') {
+    coEl.value = Math.round(curtainOpacityOf(obj) * 100);
+  }
   const hl = gel('sep-height-lbl');
   if (hl) hl.textContent = obj.kind === 'banister' ? '1.10 m' : 'Story height';
 }
@@ -3925,6 +4009,14 @@ function cancelSepDraw() {
   lastSnapResult = null;
   if (obj) plan().objects = objects().filter(o => o.id !== obj.id);
   draw2D();
+}
+
+/** Finish in-progress separator when switching tools if it has a valid segment. */
+function finishSepDrawIfReady() {
+  if (!sepDraw) return;
+  const obj = objects().find(o => o.id === sepDraw.objId);
+  if (obj?.pts?.length >= 2) finishSepDraw();
+  else cancelSepDraw();
 }
 
 function landscapeScreenBounds(obj, yOff) {
@@ -4385,10 +4477,41 @@ function findObjPlanIdx(obj) {
   return state.currentPlan;
 }
 
+function objectHomePlanIdx(obj) {
+  return findObjPlanIdx(obj);
+}
+
+/** Grids / freeform grids live on one plan sheet only — not the section-cut ghost on upper plans. */
+function objectSelectableOnPlan(obj, planIdx) {
+  if (!obj || planIdx == null) return false;
+  if (obj.type === 'grid' || obj.type === 'fgrid') {
+    return objectHomePlanIdx(obj) === planIdx;
+  }
+  return true;
+}
+
+function primarySelectedId() {
+  if (state.selected != null) return state.selected;
+  if (multiSelected.length === 1) return multiSelected[0];
+  return null;
+}
+
+function planObjectSelected(objId, planIdx) {
+  if (planIdx !== state.currentPlan) return false;
+  if (primarySelectedId() !== objId) return false;
+  for (let i = 0; i < state.plans.length; i++) {
+    if (!state.plans[i].objects.some(o => o.id === objId)) continue;
+    const obj = state.plans[i].objects.find(o => o.id === objId);
+    return objectSelectableOnPlan(obj, planIdx);
+  }
+  return false;
+}
+
 function findSelectedObj() {
-  if (!state.selected) return null;
+  const id = primarySelectedId();
+  if (id == null) return null;
   for (const p of state.plans) {
-    const o = p.objects.find(x => x.id === state.selected);
+    const o = p.objects.find(x => x.id === id);
     if (o) return o;
   }
   return null;
@@ -5289,8 +5412,8 @@ function gridGableColor(obj) {
 }
 
 function selectedGridObj() {
-  return objects().find(o => o.id === state.selected &&
-    (o.type === 'grid' || o.type === 'fgrid'));
+  const obj = findSelectedObj();
+  return obj && (obj.type === 'grid' || obj.type === 'fgrid') ? obj : null;
 }
 
 const GRID_FACADE_OUTSET = 0.15; // outer column face / facade plane (matches COL_HALF in 3D facades)
@@ -7969,6 +8092,7 @@ function hitTestSectionCutObjects(sx, sy) {
   for (let i = state.plans[0].objects.length - 1; i >= 0; i--) {
     const obj = state.plans[0].objects[i];
     if (!sectionCutVisibleOnPlan(obj, planIdx)) continue;
+    if (!objectSelectableOnPlan(obj, planIdx)) continue;
     if (obj.type === 'stair') {
       if (pointInStairBounds(sx, sy, obj, yOff)) hits.push(obj);
     } else if (obj.x != null && pointInObjectBounds(sx, sy, obj, yOff)) {
@@ -7979,7 +8103,9 @@ function hitTestSectionCutObjects(sx, sy) {
 }
 
 function hitTestSelect(sx, sy, shiftAdd) {
-  let hits = hitTestAll(sx, sy);
+  const sepHits = hitTestSeparators(sx, sy);
+  let hits = hitTestAll(sx, sy).filter(h => h.type !== 'separator');
+  if (sepHits.length) hits = [...sepHits, ...hits];
   if (state.currentPlan > 0) {
     const cutHits = hitTestSectionCutObjects(sx, sy);
     if (cutHits.length) hits = [...cutHits, ...hits.filter(h => !cutHits.includes(h))];
@@ -8121,6 +8247,7 @@ function isConnectorSelected(modIdx, connIdx) {
 
 function connectorScreenLine(modIdx, conn) {
   const pi = connPlanIdx(conn);
+  if (!state.plans[pi]) return null;
   const r = typeof modSheetRects === 'function' ? modSheetRects(modIdx, pi) : null;
   const obj = findPlanObject(conn.planObjId);
   if (!r || !obj) return null;
@@ -8211,6 +8338,7 @@ function finishMarquee() {
   const crossing = marqueeIsCrossing();
   const picked = objects().filter(obj => {
     if (obj.type === 'line' || obj.type === 'curve') return false;
+    if (!objectSelectableOnPlan(obj, state.currentPlan)) return false;
     return crossing
       ? objectIntersectsMarquee(obj, mx0, my0, mx1, my1, yOff)
       : objectContainedInMarquee(obj, mx0, my0, mx1, my1, yOff);
@@ -8230,7 +8358,13 @@ function finishMarquee() {
 
   marqueeActive = false; marqueeStart = null; marqueeEnd = null;
 
-  if (multiSelected.length > 0 || selectedConnectors.length > 0) {
+  if (multiSelected.length === 1 && selectedConnectors.length === 0) {
+    state.selected = multiSelected[0];
+    multiSelected = [];
+    document.getElementById('multi-popup')?.classList.remove('show');
+    const obj = findSelectedObj();
+    if (obj) showPropsPanel(obj);
+  } else if (multiSelected.length > 0 || selectedConnectors.length > 0) {
     state.selected = null;
     showMultiPopup(multiSelected.length, selectedConnectors.length);
   } else {
@@ -8432,7 +8566,7 @@ function updateMultiPopupUI() {
 }
 
 function updateMultiCtxMenu() {
-  const meta = multiSelected.length > 0 ? multiSelectionMeta() : null;
+  const meta = multiSelected.length > 1 ? multiSelectionMeta() : null;
   const multiAct = document.getElementById('ctx-multi-actions');
   const objAct = document.getElementById('ctx-obj-actions');
   const multiLabel = document.getElementById('ctx-multi-label');
@@ -8441,7 +8575,7 @@ function updateMultiCtxMenu() {
   const multiColorSub = document.getElementById('ctx-multi-color-submenu');
 
   if (multiAct) multiAct.style.display = meta ? 'block' : 'none';
-  if (objAct) objAct.style.display = meta ? 'none' : (objects().find(o => o.id === state.selected) ? 'block' : 'none');
+  if (objAct) objAct.style.display = meta ? 'none' : (findSelectedObj() ? 'block' : 'none');
 
   if (!meta) return;
 
@@ -8556,7 +8690,7 @@ planCanvas.addEventListener('mousedown', e => {
     const shiftAdd = isShiftAdd(e);
     const selSep = objects().find(o => o.id === state.selected && (o.type === 'separator' || o.type === 'landscape'));
     if (selSep && !shiftAdd) {
-      const ptIdx = hitSeparatorPoint(selSep, sx, sy, yOff, 14);
+      const ptIdx = hitSeparatorPoint(selSep, sx, sy, yOff, 16);
       if (ptIdx >= 0) {
         historySnapshot();
         state.sepPtDrag = {
@@ -8751,18 +8885,26 @@ planCanvas.addEventListener('contextmenu', e => {
       multiSelected.includes(o.id) && pointInObjectBounds(sx, sy, o, yOff2));
     if (inMulti) {
       document.getElementById('plan-sheet-menu') && (document.getElementById('plan-sheet-menu').style.display = 'none');
+      if (multiSelected.length === 1) {
+        state.selected = multiSelected[0];
+        clearMultiSelection();
+        const obj = findSelectedObj();
+        if (obj) showPropsPanel(obj);
+      }
       showCtxMenu(sx, sy, e.clientX, e.clientY);
       return;
     }
   }
   const hits = hitTestAll(sx, sy);
   let hitObj = hits[0];
-  if (!hitObj && state.selected) {
-    const sel = objects().find(o => o.id === state.selected);
+  if (!hitObj && primarySelectedId() != null) {
+    const sel = findSelectedObj();
     if (sel && pointInObjectBounds(sx, sy, sel, yOff2)) hitObj = sel;
   }
   if (hitObj) {
     state.selected = hitObj.id;
+    clearMultiSelection();
+    showPropsPanel(hitObj);
     draw2D();
   }
   const planIdx = hitPlanSheet(sx, sy);
@@ -8791,7 +8933,7 @@ window.addEventListener('keydown', e => {
   if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) {
     const lb = document.getElementById('render-lightbox');
     if (!lb || lb.style.display === 'none') {
-      if (tryNudgeSelectionArrow(e.code)) { e.preventDefault(); return; }
+      if (tryNudgeSelectionArrow(e.code, e)) { e.preventDefault(); return; }
     }
   }
 
@@ -8960,9 +9102,12 @@ function hitTestAll(sx, sy) {
   const yOff = planOriginY(state.currentPlan);
   const objs = objects();
   const hits = [];
+  const sepHits = hitTestSeparators(sx, sy);
+  if (sepHits.length) return sepHits;
   const EDGE = 8; // px — hit border within this distance
   for (let i = objs.length - 1; i >= 0; i--) {
     const obj = objs[i];
+    if (obj.type === 'separator' || obj.type === 'landscape') continue;
     if (obj.type === 'line') continue;
     if (obj.type === 'curve') continue;
     if (obj.type === 'circle') {
@@ -9552,7 +9697,7 @@ function openFurniturePicker() {
 
 function beginFurniturePlacement(item) {
   if (grassDraw) cancelGrassDraw();
-  if (sepDraw) cancelSepDraw();
+  if (sepDraw) finishSepDrawIfReady();
   state.pendingFurniture = item;
   state.tool = 'furniture';
   state.furnArrayAnchor = null;
@@ -9754,6 +9899,14 @@ function applyPlanLevelRangeLive() {
 
 function switchPlan(idx) {
   state.currentPlan = idx;
+  const selId = primarySelectedId();
+  if (selId != null) {
+    const obj = findSelectedObj();
+    if (!obj || !objectSelectableOnPlan(obj, idx)) {
+      state.selected = null;
+      clearMultiSelection();
+    }
+  }
   const p = state.plans[idx];
   const lbl = document.getElementById('plan-area-label');
   if (lbl) lbl.textContent = p.name + ': ' + p.subtitle;
@@ -9781,9 +9934,22 @@ function addPlan() {
   switchPlan(n - 1);
 }
 
+function purgeConnectorsOnPlanDelete(deletedIdx) {
+  if (connectorDrag?.planIdx === deletedIdx) connectorDrag = null;
+  clearConnectorSelection();
+  (state.modules || []).forEach(mod => {
+    if (!mod.connectors?.length) return;
+    mod.connectors = mod.connectors.filter(c => connPlanIdx(c) !== deletedIdx);
+    mod.connectors.forEach(c => {
+      if (c.planIdx != null && c.planIdx > deletedIdx) c.planIdx--;
+    });
+  });
+}
+
 function deletePlan(idx) {
   if (state.plans.length <= 1) return;
   if (!confirm(`Delete "${state.plans[idx].name}"? This cannot be undone.`)) return;
+  purgeConnectorsOnPlanDelete(idx);
   state.plans.splice(idx, 1);
   state.currentPlan = Math.min(state.currentPlan, state.plans.length - 1);
   state.selected = null;
@@ -11425,6 +11591,61 @@ function drawAaltoRoundTableTopView(ctx, cx, cy, r, woodCol, stroke) {
   }
 }
 
+/** Bare tree — fixed stroke weights; footprint still scales with object size. */
+function drawTreeNakedPlanSig(ctx, cx, cy, r) {
+  const ink = 'rgba(0,0,0,0.82)';
+  ctx.save();
+  ctx.lineCap = 'round';
+  if (r < 5) {
+    ctx.fillStyle = ink;
+    ctx.beginPath(); ctx.arc(cx, cy, 2, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    return;
+  }
+  const reach = Math.max(r * 0.72, 6);
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  for (let b = 0; b < 5; b++) {
+    const ang = (b / 5) * Math.PI * 2 - Math.PI / 2;
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(ang) * reach, cy + Math.sin(ang) * reach);
+  }
+  ctx.stroke();
+  if (r >= 9) {
+    ctx.strokeStyle = 'rgba(0,0,0,0.32)';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.max(r * 0.86, 8), 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.fillStyle = ink;
+  ctx.beginPath(); ctx.arc(cx, cy, 2.2, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+/** Leafy tree / shrub — simple black ring (same weight at all zooms). */
+function drawTreeCanopyPlanSig(ctx, cx, cy, r) {
+  const ink = 'rgba(0,0,0,0.78)';
+  ctx.save();
+  if (r < 5) {
+    ctx.fillStyle = ink;
+    ctx.beginPath(); ctx.arc(cx, cy, 2, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    return;
+  }
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.arc(cx, cy, Math.max(r * 0.82, 5), 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(0,0,0,0.08)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, Math.max(r * 0.45, 3), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
 function drawFurnTopView(ctx, kind, x, y, w, h, color) {
   const c = color || '#e8e5dc';
   const stroke = 'rgba(0,0,0,0.35)';
@@ -11550,35 +11771,7 @@ function drawFurnTopView(ctx, kind, x, y, w, h, color) {
       break;
     }
     case 'treeNaked': {
-      // Plan view of bare deciduous tree: trunk dot + radiating bare branch lines
-      const cx2 = w/2, cy2 = h/2, r = Math.min(w,h)/2;
-      const lw = v => v * 0.7;
-      // Canopy outline — dashed circle (no leaves)
-      ctx.strokeStyle = 'rgba(80,60,30,0.5)'; ctx.lineWidth = lw(Math.max(0.6, r*0.06));
-      ctx.setLineDash([r*0.18, r*0.12]);
-      ctx.beginPath(); ctx.arc(cx2, cy2, r*0.88, 0, Math.PI*2); ctx.stroke();
-      ctx.setLineDash([]);
-      // Trunk dot
-      ctx.fillStyle = 'rgba(80,50,20,0.85)';
-      ctx.beginPath(); ctx.arc(cx2, cy2, Math.max(1.5, r*0.1), 0, Math.PI*2); ctx.fill();
-      // Primary branches radiating out
-      const nBranch = 7;
-      ctx.strokeStyle = 'rgba(80,50,20,0.7)'; ctx.lineWidth = lw(Math.max(0.7, r*0.05));
-      for (let b = 0; b < nBranch; b++) {
-        const ang = (b / nBranch) * Math.PI * 2;
-        const bx = cx2 + Math.cos(ang) * r * 0.72;
-        const by = cy2 + Math.sin(ang) * r * 0.72;
-        ctx.beginPath(); ctx.moveTo(cx2, cy2); ctx.lineTo(bx, by); ctx.stroke();
-        // Sub-branches
-        ctx.lineWidth = lw(Math.max(0.4, r*0.03));
-        for (let s2 = -1; s2 <= 1; s2 += 2) {
-          const sang = ang + s2 * 0.55;
-          const sx2 = bx + Math.cos(sang) * r * 0.3;
-          const sy2 = by + Math.sin(sang) * r * 0.3;
-          ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(sx2, sy2); ctx.stroke();
-        }
-        ctx.lineWidth = lw(Math.max(0.7, r*0.05));
-      }
+      drawTreeNakedPlanSig(ctx, w / 2, h / 2, Math.min(w, h) / 2);
       break;
     }
     case 'curtain': case 'curtainW': {
@@ -11620,13 +11813,7 @@ function drawFurnTopView(ctx, kind, x, y, w, h, color) {
       break;
     }
     case 'treeRnd': case 'treeL': case 'plantS': case 'Evergreen': {
-      const r3 = Math.min(w,h)/2;
-      ctx.fillStyle='rgba(120,180,90,0.55)'; ctx.strokeStyle='rgba(60,120,40,0.5)';
-      ctx.lineWidth = Math.max(0.8, r3*0.08);
-      ctx.beginPath(); ctx.arc(w/2, h/2, r3*0.85, 0, Math.PI*2); ctx.fill(); ctx.stroke();
-      // Inner rings
-      ctx.beginPath(); ctx.arc(w/2, h/2, r3*0.5, 0, Math.PI*2);
-      ctx.strokeStyle='rgba(60,120,40,0.25)'; ctx.stroke();
+      drawTreeCanopyPlanSig(ctx, w / 2, h / 2, Math.min(w, h) / 2);
       break;
     }
     case 'pot': {
@@ -12565,18 +12752,54 @@ function tryRestoreAutosave() {
   return false;
 }
 
-function rotateSelected(deg) {
-  const obj = objects().find(o => o.id === state.selected);
-  if (!obj || !obj.w || !obj.h) return;
-  historySnapshot();
+function polylineCentroid(pts) {
+  let sx = 0, sy = 0;
+  pts.forEach(p => { sx += p.x; sy += p.y; });
+  return { x: sx / pts.length, y: sy / pts.length };
+}
+
+function rotatePlanPolylinePts(pts, deg) {
+  if (!pts?.length) return pts;
+  const c = polylineCentroid(pts);
+  const rad = deg * Math.PI / 180;
+  const cos = Math.cos(rad), sin = Math.sin(rad);
+  return pts.map(p => {
+    const dx = p.x - c.x, dy = p.y - c.y;
+    return {
+      x: snapPlan(c.x + dx * cos - dy * sin),
+      y: snapPlan(c.y + dx * sin + dy * cos),
+    };
+  });
+}
+
+function rotateRectLikeObject(obj, deg) {
+  if (obj.w == null || obj.h == null) return false;
   obj.rotation = ((obj.rotation || 0) + deg) % 360;
-  // Swap width/height so footprint stays readable after 90° turns
   if (deg % 90 === 0 && deg % 180 !== 0) {
     const cx = obj.x + obj.w / 2, cy = obj.y + obj.h / 2;
     const tmp = obj.w; obj.w = obj.h; obj.h = tmp;
     obj.x = cx - obj.w / 2; obj.y = cy - obj.h / 2;
   }
-  draw2D(); rebuild3D();
+  return true;
+}
+
+function rotateSelected(deg) {
+  const ids = multiSelected.length ? [...multiSelected]
+    : (state.selected != null ? [state.selected] : []);
+  if (!ids.length) return;
+  const targets = objects().filter(o => ids.includes(o.id));
+  if (!targets.length) return;
+  historySnapshot();
+  let moved = false;
+  targets.forEach(obj => {
+    if ((obj.type === 'separator' || obj.type === 'landscape') && obj.pts?.length >= 2) {
+      obj.pts = rotatePlanPolylinePts(obj.pts, deg);
+      moved = true;
+    } else if (rotateRectLikeObject(obj, deg)) {
+      moved = true;
+    }
+  });
+  if (moved) { draw2D(); rebuild3D(); }
 }
 
 function initAll() {
@@ -14652,15 +14875,16 @@ deleteSelected = function() {
 
 // ── Fix hitTestAll to include line and curve, edge-only for rects ──
 hitTestAll = function(sx, sy) {
+  const sepHits = hitTestSeparators(sx, sy);
+  if (sepHits.length) return sepHits;
   const yOff=planOriginY(state.currentPlan);
   const objs=objects();
   const hits=[];
   const HIT=8;
   for(let i=objs.length-1;i>=0;i--){
     const obj=objs[i];
-    if(obj.type==='separator'){
-      if(hitSeparatorPolyline(obj,sx,sy,yOff,HIT)) hits.push(obj);
-    } else if(obj.type==='landscape'){
+    if(obj.type==='separator') continue;
+    if(obj.type==='landscape'){
       if(pointInLandscapePoly(obj,sx,sy,yOff,true)) hits.push(obj);
     } else if(obj.type==='line'){
       const a=wts(obj.x1,obj.y1,yOff),b=wts(obj.x2,obj.y2,yOff);
@@ -14969,8 +15193,9 @@ showCtxMenu=function(sx,sy,cx,cy){
   syncSnapAllRows();
 
   const onPlan = hitPlanSheet(sx, sy) >= 0;
-  const hasObj = !!objects().find(o => o.id === state.selected);
-  const multiMeta = multiSelected.length > 0 ? multiSelectionMeta() : null;
+  const obj = findSelectedObj();
+  const hasObj = !!obj;
+  const multiMeta = multiSelected.length > 1 ? multiSelectionMeta() : null;
   const objAct = document.getElementById('ctx-obj-actions');
   if (objAct) objAct.style.display = multiMeta ? 'none' : (hasObj ? 'block' : 'none');
   updateMultiCtxMenu();
@@ -14993,7 +15218,6 @@ showCtxMenu=function(sx,sy,cx,cy){
   // Show color submenu trigger for objects that support color
   const colorWrap=document.getElementById('ctx-color-wrap');
   const csub=document.getElementById('ctx-color-submenu');
-  const obj = objects().find(o=>o.id===state.selected);
   const hasColor = !multiMeta && obj && isColorableType(obj.type);
   if(colorWrap) colorWrap.style.display = hasColor ? 'block' : 'none';
 
@@ -16679,6 +16903,7 @@ function drawFacadeConnectorAnchors() {
 
     mod.connectors.forEach((conn, connIdx) => {
       const pi = connPlanIdx(conn);
+      if (!state.plans[pi]) return;
       const r = modSheetRects(modIdx, pi);
       if (!r) return;
       const obj = findPlanObject(conn.planObjId);
@@ -17968,7 +18193,7 @@ setTool=function(t){
     modPencilStart=null;
     lastModSnap=null;
   }
-  if(sepDraw) cancelSepDraw();
+  if(sepDraw) finishSepDrawIfReady();
   if(grassDraw) cancelGrassDraw();
   hideMeasure();
   _origSetTool(t);
@@ -17995,6 +18220,7 @@ _planCanvasForSep && _planCanvasForSep.addEventListener('mousedown', function(e)
       id: nextId(), type: 'separator',
       kind: statePendingSeparatorKind,
       banisterStyle: statePendingSeparatorKind === 'banister' ? 'solid' : undefined,
+      curtainOpacity: statePendingSeparatorKind === 'curtain' ? 0.70 : undefined,
       color: meta.color,
       pts: [{ x: wx, y: wy }],
     };
@@ -18013,7 +18239,7 @@ _planCanvasForSep && _planCanvasForSep.addEventListener('mousedown', function(e)
 }, true);
 
 window.addEventListener('mousemove', function(e) {
-  if (state.tool !== 'separator' || !sepDraw) return;
+  if (!sepDraw) return;
   const r = _planCanvasForSep.getBoundingClientRect();
   const sx = e.clientX - r.left, sy = e.clientY - r.top;
   const baseY = planOriginY(state.currentPlan);
@@ -18192,22 +18418,13 @@ draw2D=function(){
     }
     ctx2.restore();
   }
-  // Separator rubber-band preview
-  if (state.tool === 'separator' && sepDraw && lastSnapResult) {
+  // Room separator in-progress preview (full path + cursor — matches finished plan signature)
+  if (sepDraw && lastSnapResult) {
     const obj = objects().find(o => o.id === sepDraw.objId);
-    const last = obj?.pts?.[obj.pts.length - 1];
-    if (last) {
-      const baseY = planOriginY(state.currentPlan);
-      const ls = wts(last.x, last.y, baseY);
-      const ex = lastSnapResult.sx, ey = lastSnapResult.sy;
-      const meta = separatorKindMeta(obj?.kind || statePendingSeparatorKind);
-      ctx2.save();
-      ctx2.strokeStyle = meta.color || '#888';
-      ctx2.lineWidth = Math.max(2, (meta.thickM || 0.1) * PX_PER_M * state.zoom);
-      ctx2.setLineDash(obj?.kind === 'curtain' ? [5, 4] : []);
-      ctx2.beginPath(); ctx2.moveTo(ls.x, ls.y); ctx2.lineTo(ex, ey); ctx2.stroke();
-      if (lastSnapResult) drawSnapIndicator({ ...lastSnapResult, sx: ex, sy: ey });
-      ctx2.restore();
+    if (obj?.pts?.length) {
+      const ex = { x: lastSnapResult.sx, y: lastSnapResult.sy };
+      drawSeparatorPlanPath(ctx2, obj, planOriginY(state.currentPlan), ex, false, false);
+      drawSnapIndicator({ ...lastSnapResult, sx: ex.x, sy: ex.y });
     }
   }
   // Grass patch rubber-band + fill preview
