@@ -799,6 +799,7 @@
   </div>
   <div class="status-dot active" id="status-dot"></div>
   <div class="spacer"></div>
+  <button class="top-btn" id="areas-btn" onclick="toggleAreaPanel()" title="Floor areas per level">▦ Areas</button>
   <button class="top-btn" onclick="saveProject()" title="Save project as JSON file">↓ Save</button>
   <button class="top-btn" onclick="loadProjectDialog()" title="Load project from JSON file">↑ Load</button>
   <button class="top-btn" onclick="confirmResetProject()" title="Clear everything and start a blank project">↺ New</button>
@@ -1837,8 +1838,17 @@
   </div>
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-<script>
+<script type="module">
+// Three.js is loaded as an ES module (the only build modern Three.js ships), then the app below
+// runs as a normal global script so all the inline onclick="..." handlers keep working.
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js';
+THREE.ColorManagement.enabled = false; // keep the original (r128) colour look
+window.THREE = THREE;
+const app = document.createElement('script');
+app.textContent = document.getElementById('bimster-app').textContent;
+document.body.appendChild(app);
+</script>
+<script type="text/plain" id="bimster-app">
 // ═══════════════════════════════════════════════════════
 // STATE
 // ═══════════════════════════════════════════════════════
@@ -4759,7 +4769,9 @@ const threeRenderer = new THREE.WebGLRenderer({ canvas: document.getElementById(
 threeRenderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 threeRenderer.setClearColor(0xe8e4dd);
 threeRenderer.shadowMap.enabled = true;
-threeRenderer.shadowMap.type = THREE.PCFSoftShadowMap;
+threeRenderer.shadowMap.type = THREE.PCFShadowMap;
+// Keep the original (r128) colour look; light intensities are scaled by LIGHT_SCALE below.
+threeRenderer.outputColorSpace = THREE.LinearSRGBColorSpace;
 
 const threeScene = new THREE.Scene();
 const threeScene2 = new THREE.Scene(); // render mode scene
@@ -4773,10 +4785,12 @@ threeCamera.lookAt(0, 3, 0);
 threeRenderer.toneMapping = THREE.ACESFilmicToneMapping;
 threeRenderer.toneMappingExposure = 0.88; // pulls highlights down
 
-const ambLight = new THREE.AmbientLight(0xffffff, 0.28);
+// Three.js r155+ uses physically based light units; x PI reproduces the old (legacy) brightness.
+const LIGHT_SCALE = Math.PI;
+const ambLight = new THREE.AmbientLight(0xffffff, 0.28 * LIGHT_SCALE);
 threeScene.add(ambLight);
 
-const sunLight = new THREE.DirectionalLight(0xffe8c8, 1.0);
+const sunLight = new THREE.DirectionalLight(0xffe8c8, 1.0 * LIGHT_SCALE);
 sunLight.position.set(18, 16, 8); // angled so top faces don't get full perpendicular hit
 sunLight.castShadow = true;
 sunLight.shadow.mapSize.set(2048, 2048);
@@ -4790,7 +4804,7 @@ sunLight.shadow.bias = -0.001;
 threeScene.add(sunLight);
 
 // Side fill — lifts shadow faces without washing top faces
-const fillLight = new THREE.DirectionalLight(0xc8d8e8, 0.5);
+const fillLight = new THREE.DirectionalLight(0xc8d8e8, 0.5 * LIGHT_SCALE);
 fillLight.position.set(-10, 4, -6);
 threeScene.add(fillLight);
 
@@ -10595,12 +10609,12 @@ function triggerRender() {
   vp.style.transition = 'filter 0.3s';
   vp.style.filter = 'saturate(1.4) contrast(1.05)';
   threeRenderer.setClearColor(0xf5f0e8);
-  sunLight.intensity = 0.95;
+  sunLight.intensity = 0.95 * LIGHT_SCALE;
   render3D();
   setTimeout(() => {
     vp.style.filter = '';
     threeRenderer.setClearColor(0xf5f3ef);
-    sunLight.intensity = 0.85;
+    sunLight.intensity = 0.85 * LIGHT_SCALE;
     render3D();
   }, 2000);
 }
@@ -12626,8 +12640,11 @@ function projectSnapshot() {
 }
 
 function saveProject() {
-  const data = JSON.stringify(projectSnapshot(), null, 2);
-  const blob = new Blob([data], { type: 'application/json' });
+  const snap = projectSnapshot();
+  const data = JSON.stringify(snap, null, 2);
+  // The file also carries finished renders; the localStorage autosave below does not (size limit).
+  const fileData = JSON.stringify({ ...snap, renders: projectRendersForSave() }, null, 2);
+  const blob = new Blob([fileData], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   const name = (document.getElementById('proj-name-btn').textContent || 'bimster_v2').replace(/\s+/g,'_');
@@ -12650,6 +12667,7 @@ function loadProjectFile(input) {
     try {
       const data = JSON.parse(e.target.result);
       applyProjectData(data);
+      importProjectRenders(data.renders);
     } catch(err) { alert('Invalid project file: ' + err.message); }
   };
   reader.readAsText(file);
@@ -12657,7 +12675,7 @@ function loadProjectFile(input) {
 }
 
 function confirmResetProject() {
-  if (!confirm('Start over with a blank project? All plans, objects, modules, and saved views will be deleted. This cannot be undone.')) return;
+  if (!confirm('Start over with a blank project? All plans, objects, modules, saved views and renders will be deleted. This cannot be undone.')) return;
   resetProject();
 }
 
@@ -12687,6 +12705,7 @@ function resetProject() {
     localStorage.removeItem('bimster_autosave');
   } catch (e) {}
   if (typeof clearContextBuildings === 'function') clearContextBuildings();
+  clearSavedRenders();
   renderPlanDropdown();
   renderSavedViews();
   setTool('rect');
@@ -12730,6 +12749,7 @@ function applyProjectData(data) {
 // Autosave to localStorage on changes (debounced)
 let _autosaveTimer = null;
 function scheduleAutosave() {
+  scheduleAreaPanelUpdate();
   clearTimeout(_autosaveTimer);
   _autosaveTimer = setTimeout(() => {
     try { localStorage.setItem('bimster_v2_autosave', JSON.stringify(projectSnapshot())); } catch(e) {}
@@ -12812,6 +12832,7 @@ function initAll() {
   if (!restored) seedProject();
   fit2D();
   setTimeout(() => { zoomExtents(); renderSavedViews(); renderPlanDropdown(); }, 100);
+  restoreSavedRenders();
 }
 // Default prompts
 const PHOTO_RENDER_STYLE = `PHOTOREALISTIC STYLE (target look — soft Nordic courtyard photography):
@@ -13132,11 +13153,23 @@ function getRenderContextBlock(s, mode) {
 }
 // Gemini image models — tried in order until one succeeds (Google AI Studio).
 const DEFAULT_RENDER_MODELS = [
-  'gemini-3.1-flash-image-preview',
+  'gemini-nano-banana-2.1',
   'gemini-3.1-flash-image',
+  'gemini-3-pro-image',
   'gemini-2.5-flash-image',
-  'gemini-3-pro-image-preview',
 ];
+
+// With a proxy URL set, requests go to the proxy, which adds the API key server-side,
+// so no key needs to live in this browser. Without one, the browser calls Google directly.
+function renderEndpoint(s, model) {
+  const base = (s.proxyUrl || '').trim().replace(/\/+$/, '');
+  return (base || 'https://generativelanguage.googleapis.com') + `/v1beta/models/${model}:generateContent`;
+}
+function renderHeaders(s) {
+  const h = { 'Content-Type': 'application/json' };
+  if (s.apiKey) h['x-goog-api-key'] = s.apiKey;
+  return h;
+}
 
 function getAdminSettings() {
   try { return JSON.parse(localStorage.getItem('bimster_v2_admin') || localStorage.getItem('bimster_admin') || '{}'); } catch { return {}; }
@@ -13145,6 +13178,7 @@ function getAdminSettings() {
 function saveAdminSettings() {
   const s = {
     apiKey: document.getElementById('admin-api-key').value.trim(),
+    proxyUrl: document.getElementById('admin-proxy-url').value.trim(),
     promptPhoto: document.getElementById('admin-prompt-photo').value.trim() || DEFAULT_PROMPTS.photorealistic,
     promptInterior: document.getElementById('admin-prompt-interior').value.trim() || DEFAULT_PROMPTS.interior,
     promptModel: document.getElementById('admin-prompt-model').value.trim() || DEFAULT_PROMPTS.model,
@@ -13159,6 +13193,7 @@ function openAdminPanel() {
   if (rm) rm.style.display = 'none';
   const s = getAdminSettings();
   document.getElementById('admin-api-key').value = s.apiKey || '';
+  document.getElementById('admin-proxy-url').value = s.proxyUrl || '';
   document.getElementById('admin-prompt-photo').value = s.promptPhoto || DEFAULT_PROMPTS.photorealistic;
   document.getElementById('admin-prompt-interior').value = s.promptInterior || DEFAULT_PROMPTS.interior;
   document.getElementById('admin-prompt-model').value = s.promptModel || DEFAULT_PROMPTS.model;
@@ -13248,6 +13283,182 @@ function renderStrip() {
   });
 }
 
+// ── FLOOR AREA PANEL ──
+// Gross floor area per level from the Plan 01 massing (the objects that drive the 3D model).
+// Footprints are unioned on a 0.1 m raster so overlapping masses/grids are not double counted.
+const AREA_CELL_M = 0.1;
+const AREA_HOST_TYPES = ['mass', 'wall', 'grid', 'fgrid', 'slab', 'stair'];
+
+function areaFootprintTest(o) {
+  if (o.type === 'fgrid') {
+    const pts = fgridEdgePolyWorldPts(o);
+    if (pts.length >= 3) return (x, y) => areaPointInPoly(x, y, pts);
+  }
+  return (x, y) => x >= o.x && x <= o.x + o.w && y >= o.y && y <= o.y + o.h;
+}
+
+function areaPointInPoly(x, y, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const a = pts[i], b = pts[j];
+    if ((a.y > y) !== (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}
+
+function areaHostFloors(o) {
+  if (o.type === 'slab') return o.floors || 1;
+  return o.floors || 4;
+}
+
+function computeFloorAreas() {
+  const objs = (state.plans[0] && state.plans[0].objects) || [];
+  const hosts = objs.filter(o => AREA_HOST_TYPES.includes(o.type) && o.w > 0 && o.h > 0);
+  const voids = objs.filter(v => v.type === 'void' && v.w > 0 && v.h > 0 && v.cutSlabs !== false);
+  if (!hosts.length) return { levels: [], total: 0 };
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  hosts.forEach(o => { minX = Math.min(minX, o.x); minY = Math.min(minY, o.y); maxX = Math.max(maxX, o.x + o.w); maxY = Math.max(maxY, o.y + o.h); });
+  const step = mToWorld(AREA_CELL_M);
+  const nx = Math.ceil((maxX - minX) / step), ny = Math.ceil((maxY - minY) / step);
+  const maxLevel = Math.max(...hosts.map(areaHostFloors));
+  const fh = buildingFloorH();
+  const cellM2 = AREA_CELL_M * AREA_CELL_M;
+  const levels = [];
+  for (let L = 1; L <= maxLevel; L++) {
+    const hs = hosts.filter(o => areaHostFloors(o) >= L);
+    if (!hs.length) continue;
+    const tests = hs.map(o => ({ o, t: areaFootprintTest(o) }));
+    const cuts = L >= 2 ? voids.filter(v => voidVisibleAtLevel(v, L, objs, fh)) : [];
+    let cells = 0;
+    for (let j = 0; j < ny; j++) {
+      const y = minY + (j + 0.5) * step;
+      const rowTests = tests.filter(({ o }) => y >= o.y && y <= o.y + o.h);
+      if (!rowTests.length) continue;
+      const rowCuts = cuts.filter(v => y >= v.y && y <= v.y + v.h);
+      for (let i = 0; i < nx; i++) {
+        const x = minX + (i + 0.5) * step;
+        if (!rowTests.some(({ t }) => t(x, y))) continue;
+        if (rowCuts.some(v => x >= v.x && x <= v.x + v.w)) continue;
+        cells++;
+      }
+    }
+    levels.push({ level: L, area: cells * cellM2 });
+  }
+  return { levels, total: levels.reduce((a, l) => a + l.area, 0) };
+}
+
+function fmtM2(a) { return Math.round(a).toLocaleString('en-US').replace(/,/g, ' ') + ' m²'; }
+
+function updateAreaPanel() {
+  const panel = document.getElementById('area-panel');
+  if (!panel || panel.style.display === 'none') return;
+  const body = document.getElementById('area-panel-body');
+  const { levels, total } = computeFloorAreas();
+  if (!levels.length) { body.innerHTML = '<div style="color:var(--text3)">No masses, grids or slabs on Plan 01 yet.</div>'; return; }
+  const row = (a, b, bold) => `<div style="display:flex;justify-content:space-between;padding:2px 0;${bold ? 'border-top:1px solid var(--border2);margin-top:4px;padding-top:5px;font-weight:500;color:var(--text)' : 'color:var(--text2)'}"><span>${a}</span><span>${b}</span></div>`;
+  let html = '';
+  for (let i = levels.length - 1; i >= 0; i--) {
+    const l = levels[i];
+    html += row(l.level === 1 ? 'Level 1 (ground)' : 'Level ' + l.level, fmtM2(l.area));
+  }
+  html += row('Total GFA', fmtM2(total), true);
+  html += row('Footprint', fmtM2(levels[0].level === 1 ? levels[0].area : 0));
+  body.innerHTML = html;
+}
+
+let _areaPanelTimer = null;
+function scheduleAreaPanelUpdate() {
+  const panel = document.getElementById('area-panel');
+  if (!panel || panel.style.display === 'none') return;
+  clearTimeout(_areaPanelTimer);
+  _areaPanelTimer = setTimeout(updateAreaPanel, 150);
+}
+
+function toggleAreaPanel() {
+  const panel = document.getElementById('area-panel');
+  const open = panel.style.display === 'none';
+  panel.style.display = open ? 'block' : 'none';
+  const btn = document.getElementById('areas-btn');
+  if (btn) btn.style.background = open ? 'var(--bg3)' : '';
+  if (open) updateAreaPanel();
+}
+
+// ── RENDER LIBRARY PERSISTENCE (IndexedDB) ──
+// Finished renders survive reloads (IndexedDB) and travel with the project file (Save/Load).
+const RENDER_DB_NAME = 'bimster_v2_renders', RENDER_DB_STORE = 'renders';
+let _renderDbPromise = null;
+function renderDb() {
+  if (!_renderDbPromise) {
+    _renderDbPromise = new Promise((resolve, reject) => {
+      if (!window.indexedDB) { reject(new Error('IndexedDB unavailable')); return; }
+      const rq = indexedDB.open(RENDER_DB_NAME, 1);
+      rq.onupgradeneeded = () => rq.result.createObjectStore(RENDER_DB_STORE, { keyPath: 'id' });
+      rq.onsuccess = () => resolve(rq.result);
+      rq.onerror = () => reject(rq.error);
+    });
+  }
+  return _renderDbPromise;
+}
+async function renderDbTx(mode, fn) {
+  const db = await renderDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(RENDER_DB_STORE, mode);
+    const rq = fn(tx.objectStore(RENDER_DB_STORE));
+    tx.oncomplete = () => resolve(rq && rq.result);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+function renderRecord(job) {
+  return { id: job.id, mode: job.mode, label: job.label, thumb: job.thumb || null,
+           imgSrc: job.imgSrc, createdAt: job.createdAt || Date.now() };
+}
+function persistRender(job) {
+  renderDbTx('readwrite', st => st.put(renderRecord(job))).catch(e => console.warn('Render not saved:', e));
+}
+function forgetRender(id) {
+  renderDbTx('readwrite', st => st.delete(id)).catch(() => {});
+}
+function clearSavedRenders() {
+  renderQueue = renderQueue.filter(j => j.status === 'running');
+  renderDbTx('readwrite', st => st.clear()).catch(() => {});
+  syncRenderStripTrigger(); renderStrip();
+}
+function renderJobFromRecord(r) {
+  return { ...r, status: 'done', progress: 100, statusText: 'Done', error: null };
+}
+function syncRenderStripTrigger() {
+  const trigger = document.getElementById('render-strip-trigger');
+  if (trigger) trigger.style.display = renderQueue.length ? 'flex' : 'none';
+}
+async function restoreSavedRenders() {
+  try {
+    const recs = await renderDbTx('readonly', st => st.getAll());
+    if (!recs || !recs.length) return;
+    recs.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    const have = new Set(renderQueue.map(j => j.id));
+    renderQueue = recs.filter(r => r.imgSrc && !have.has(r.id)).map(renderJobFromRecord).concat(renderQueue);
+    renderIdCounter = Math.max(renderIdCounter, ...renderQueue.map(j => j.id || 0));
+    syncRenderStripTrigger(); renderStrip();
+  } catch (e) { console.warn('Could not restore renders:', e); }
+}
+// Renders from a loaded project file are added to the library (duplicates skipped).
+function importProjectRenders(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  const key = r => (r.createdAt || 0) + '|' + (r.imgSrc || '').length;
+  const have = new Set(renderQueue.filter(j => j.imgSrc).map(key));
+  const fresh = list.filter(r => r && typeof r.imgSrc === 'string' && r.imgSrc.startsWith('data:image/') && !have.has(key(r)));
+  fresh.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  fresh.forEach(r => {
+    const job = renderJobFromRecord({ ...r, id: ++renderIdCounter });
+    renderQueue.push(job);
+    persistRender(job);
+  });
+  syncRenderStripTrigger(); renderStrip();
+}
+function projectRendersForSave() {
+  return renderQueue.filter(j => j.imgSrc).map(renderRecord);
+}
+
 // ── LIGHTBOX ──
 let _lbIdx = 0;
 
@@ -13266,6 +13477,7 @@ function _showLbFrame(done) {
   if (!done.length) return;
   _lbIdx = ((_lbIdx % done.length) + done.length) % done.length;
   const job = done[_lbIdx];
+  _lbJobId = job.id;
   document.getElementById('render-lb-img').src = job.imgSrc;
   document.getElementById('render-lb-label').textContent = job.label + '  ·  ' + (_lbIdx+1) + ' / ' + done.length;
   const dl = document.getElementById('render-lb-dl');
@@ -13273,6 +13485,17 @@ function _showLbFrame(done) {
   dl.download = 'bimster_v2-' + job.mode + '-' + job.id + '.png';
 }
 
+let _lbJobId = null;
+function deleteLightboxRender() {
+  if (_lbJobId == null) return;
+  if (!confirm('Delete this render? This cannot be undone.')) return;
+  const id = _lbJobId;
+  renderQueue = renderQueue.filter(j => j.id !== id);
+  forgetRender(id);
+  syncRenderStripTrigger(); renderStrip();
+  if (!renderQueue.some(j => j.imgSrc)) { closeLightbox(); return; }
+  _showLbFrame();
+}
 function lbPrev() { _lbIdx--; _showLbFrame(); }
 function lbNext() { _lbIdx++; _showLbFrame(); }
 
@@ -13296,7 +13519,7 @@ function renderRenderLibrary() { renderStrip(); }
 async function startRender(mode) {
   toggleRenderMenu();
   const s = getAdminSettings();
-  if (!s.apiKey) { openAdminPanel(); return; }
+  if (!s.apiKey && !s.proxyUrl) { openAdminPanel(); return; }
 
   render3D();
   await new Promise(r => setTimeout(r, 80));
@@ -13358,10 +13581,10 @@ async function runRenderJob(job, viewportB64, s) {
     const tid = setTimeout(() => controller.abort(), 120000); // 2 min per model
     try {
       res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        renderEndpoint(s, model),
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': s.apiKey },
+          headers: renderHeaders(s),
           signal: controller.signal,
           body: JSON.stringify({
             contents: [{ role: 'user', parts: [
@@ -13428,6 +13651,8 @@ async function runRenderJob(job, viewportB64, s) {
 
     job.imgSrc = `data:${imgPart.inlineData.mimeType};base64,${imgPart.inlineData.data}`;
     job.status = 'done'; job.progress = 100; job.statusText = 'Done';
+    job.createdAt = Date.now();
+    persistRender(job);
   } catch(err) {
     job.status = 'error';
     job.error = err.name === 'AbortError' ? 'Timed out after 2 min.' : err.message;
@@ -18532,6 +18757,11 @@ requestAnimationFrame(() => {
     </label>
     <input id="admin-api-key" type="password" placeholder="AIza..."
       style="width:100%;padding:8px;border:1px solid var(--border2);border-radius:6px;font-size:12px;font-family:var(--mono);background:var(--bg);color:var(--text);box-sizing:border-box;margin-bottom:12px">
+    <label style="display:block;font-size:11px;color:var(--text3);margin-bottom:4px">
+      Render proxy URL <span style="font-size:10px">(optional — use instead of a key when sharing the app)</span>
+    </label>
+    <input id="admin-proxy-url" type="url" placeholder="https://bimster-render.example.workers.dev"
+      style="width:100%;padding:8px;border:1px solid var(--border2);border-radius:6px;font-size:12px;font-family:var(--mono);background:var(--bg);color:var(--text);box-sizing:border-box;margin-bottom:12px">
     <label style="display:block;font-size:11px;color:var(--text3);margin-bottom:4px">Photorealistic prompt (exterior)</label>
     <textarea id="admin-prompt-photo" rows="3"
       style="width:100%;padding:8px;border:1px solid var(--border2);border-radius:6px;font-size:11px;font-family:var(--mono);background:var(--bg);color:var(--text);resize:vertical;box-sizing:border-box;margin-bottom:12px"></textarea>
@@ -18555,6 +18785,20 @@ requestAnimationFrame(() => {
 <!-- ═══ RENDER OUTPUT MODAL ═══ -->
 
 <!-- ═══ RENDER STRIP (single row, hover tab from right edge) ═══ -->
+<div id="area-panel"
+  style="display:none;position:fixed;top:50px;right:12px;z-index:300;width:250px;
+    background:var(--panel);border:1px solid var(--border2);border-radius:8px;
+    box-shadow:0 4px 16px rgba(0,0,0,0.12);padding:10px 12px;font-size:12px;">
+  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+    <span style="font-weight:500">Floor areas</span>
+    <button onclick="toggleAreaPanel()" style="background:none;border:none;cursor:pointer;font-size:16px;color:var(--text3);line-height:1">×</button>
+  </div>
+  <div id="area-panel-body" style="font-family:var(--mono);font-size:11px"></div>
+  <div style="margin-top:8px;font-size:10px;color:var(--text3);line-height:1.4">
+    Gross area from Plan 01 masses, grids, slabs and stairs, minus voids that cut slabs. Accurate to about 0.1 m².
+  </div>
+</div>
+
 <div id="render-strip-trigger"
   style="position:fixed;right:0;bottom:80px;width:18px;height:72px;z-index:410;
     display:none;align-items:center;justify-content:center;
@@ -18592,6 +18836,9 @@ requestAnimationFrame(() => {
       <div id="render-lb-label" style="font-size:11px;color:rgba(255,255,255,0.6);font-family:var(--mono);margin-bottom:8px;"></div>
       <a id="render-lb-dl" style="font-size:11px;color:#fff;background:rgba(255,255,255,0.15);
         padding:5px 14px;border-radius:5px;text-decoration:none;border:1px solid rgba(255,255,255,0.2);">↓ Download</a>
+      <button onclick="deleteLightboxRender()" title="Delete this render"
+        style="font-size:11px;color:rgba(255,255,255,0.75);background:none;margin-left:6px;
+        padding:5px 12px;border-radius:5px;border:1px solid rgba(255,255,255,0.2);cursor:pointer;font-family:inherit">Delete</button>
     </div>
     <button onclick="lbNext()"
       style="background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.2);color:#fff;
